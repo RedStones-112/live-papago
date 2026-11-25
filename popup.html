@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  body { max-width: 420px; font: 14px sans-serif; padding: 12px; }
+  label, select, input, button { display: block; width: 100%; box-sizing: border-box; margin: 6px 0; }
+  .chk { display: flex; gap: 8px; align-items: center; }
+  .chk input { width: auto; margin: 0; }
+  small { color: #666; }
+  #usage { background: #f3f3f3; border-radius: 8px; padding: 10px; margin: 10px 0; line-height: 1.6; }
+  #err { color: #c00; word-break: break-all; font-size: 12px; }
+</style>
+<label class="chk"><input type="checkbox" id="auto"> 모든 페이지 자동 번역 (비용↑, 기본은 끔)</label>
+<small>끄면 화면 오른쪽 아래 버튼으로 필요한 페이지/이미지만 번역합니다.</small>
+<select id="source">
+  <option value="en">영어</option><option value="ja">일본어</option>
+  <option value="zh-CN">중국어(간체)</option><option value="zh-TW">중국어(번체)</option>
+  <option value="es">스페인어</option><option value="fr">프랑스어</option>
+  <option value="de">독일어</option><option value="ru">러시아어</option>
+  <option value="ko">한국어</option>
+</select>
+<select id="target">
+  <option value="ko">→ 한국어</option><option value="en">→ 영어</option>
+  <option value="ja">→ 일본어</option>
+</select>
+<input id="keyId" placeholder="NCP Client ID (API-KEY-ID)">
+<input id="keySecret" type="password" placeholder="NCP Client Secret (API-KEY)">
+<div id="usage"></div>
+<div id="err"></div>
+<script src="popup.js"></script>
