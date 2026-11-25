@@ -1,4 +1,5 @@
-const F = ["auto", "source", "target", "keyId", "keySecret"];
+const F = ["auto", "boxMode", "source", "target", "keyId", "keySecret"];
+const isCheck = (f) => f === "auto" || f === "boxMode";
 const $ = (id) => document.getElementById(id);
 const won = (n) => n.toLocaleString("ko-KR") + "원";
 
@@ -19,7 +20,7 @@ function renderUsage(u) {
 function render(s) {
   for (const f of F) {
     if (document.activeElement === $(f)) continue;
-    if (f === "auto") $(f).checked = !!s[f];
+    if (isCheck(f)) $(f).checked = !!s[f];
     else if (s[f]) $(f).value = s[f];
   }
   $("err").textContent = s.lastError || "";
@@ -32,6 +33,6 @@ browser.storage.onChanged.addListener(load);
 
 for (const f of F) {
   $(f).addEventListener("change", () =>
-    browser.storage.local.set({ [f]: f === "auto" ? $(f).checked : $(f).value.trim(), lastError: "" })
+    browser.storage.local.set({ [f]: isCheck(f) ? $(f).checked : $(f).value.trim(), lastError: "" })
   );
 }

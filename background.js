@@ -135,7 +135,7 @@ async function translateScreen(m) {
       fg: lum > 140 ? "#111" : "#fff",
     });
   }
-  return boxes;
+  return { boxes, img: data.renderedImage || "" };
 }
 
 browser.runtime.onMessage.addListener((m, sender) => {
@@ -145,5 +145,5 @@ browser.runtime.onMessage.addListener((m, sender) => {
   if (m.type === "shot")
     return shot(sender).then((dataUrl) => ({ ok: true, dataUrl }), fail);
   if (m.type === "screen")
-    return translateScreen(m).then((boxes) => ({ ok: true, boxes }), fail);
+    return translateScreen(m).then((r) => ({ ok: true, boxes: r.boxes, img: r.img }), fail);
 });

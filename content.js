@@ -215,7 +215,7 @@
       sync();
       return flash(btnScr, "번역할 글자를 못 찾음");
     }
-    drawOverlay(res.boxes);
+    drawOverlay(res.boxes, res.img);
   }
 
   function fail(res) {
@@ -229,13 +229,27 @@
     flash(btnScr, "⚠ 실패 (설정에서 오류 확인)");
   }
 
-  function drawOverlay(boxes) {
+  function drawOverlay(boxes, img) {
     overlay = document.createElement("div");
     overlay.style.cssText =
       "position:absolute;left:0;top:0;width:0;height:0;z-index:2147483646;pointer-events:none;";
     const sx = window.scrollX;
     const sy = window.scrollY;
+    // Papago가 돌려준 번역 이미지(원문 글자 제거 + 번역문 삽입)를 글자 영역만 잘라서 덮는다 -> 배경 박스 없음
+    const useImg = !!img && !cfg.boxMode;
+    if (useImg) overlay.style.setProperty("--ph", `url(data:image/png;base64,${img})`);
     for (const b of boxes) {
+      if (useImg) {
+        const P = 4;
+        const d = document.createElement("div");
+        d.style.cssText =
+          `position:absolute;left:${b.x + sx - P}px;top:${b.y + sy - P}px;` +
+          `width:${b.w + 2 * P}px;height:${b.h + 2 * P}px;background-image:var(--ph);` +
+          `background-repeat:no-repeat;background-size:${innerWidth}px ${innerHeight}px;` +
+          `background-position:${-(b.x - P)}px ${-(b.y - P)}px;pointer-events:none;`;
+        overlay.appendChild(d);
+        continue;
+      }
       let fs = Math.max(9, Math.min(40, b.lh * 0.8));
       const need = () => Math.ceil((b.text.length * fs) / Math.max(b.w, 1)) * fs * 1.2;
       while (need() > b.h * 1.05 && fs > 9) fs -= 1;
@@ -253,8 +267,8 @@
 
   // ---------- 설정 ----------
   const load = () =>
-    browser.storage.local.get(["auto", "source", "target"]).then((s) => {
-      cfg = { auto: !!s.auto, source: s.source || "en", target: s.target || "ko" };
+    browser.storage.local.get(["auto", "source", "target", "boxMode"]).then((s) => {
+      cfg = { auto: !!s.auto, source: s.source || "en", target: s.target || "ko", boxMode: !!s.boxMode };
       sync();
     });
   makeFab();

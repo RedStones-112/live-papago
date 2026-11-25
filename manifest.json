@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Live Papago",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "웹 서핑 중 페이지를 파파고 API로 실시간 번역 (Firefox)",
   "browser_specific_settings": { "gecko": { "id": "live-papago@personal.local" } },
   "permissions": ["storage", "<all_urls>","https://papago.apigw.ntruss.com/*", "https://naveropenapi.apigw.ntruss.com/*"],
