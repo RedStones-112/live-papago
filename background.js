@@ -1,68 +1,169 @@
-// 파파고(NCP) 번역 API 호출. 엔드포인트가 다르면 여기만 바꾸면 됨.
-const ENDPOINT = "https://papago.apigw.ntruss.com/nmt/v1/translation";
-const cache = new Map(); // "src|tgt|text" -> 번역문
+// 번역 엔진: Microsoft Translator F0(기본, 매달 200만 자 무료) / DeepL(평생 100만 자, 예비) / 내 PC 모델(선택).
+// 고른 엔진이 실패하면(키 없음, 한도 초과 등) 다음 엔진으로 자동 대체.
+const MS = "https://api.cognitive.microsofttranslator.com/translate?api-version=3.0";
+const DEEPL = "https://api-free.deepl.com/v2";
+const cache = new Map(); // "tgt|text" -> 번역문
 
-// 사용량 집계 (이 확장이 보낸 호출만, 월 단위로 초기화)
+// 사용량 집계 (이 확장이 보낸 글자 수, 월 단위로 초기화). add = {textChars: 10, msChars: 10, ...}
 let usageQ = Promise.resolve();
-function bump(kind, calls, chars) {
+function bump(add) {
   usageQ = usageQ.then(async () => {
     const d = new Date();
     const month = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
     let { usage } = await browser.storage.local.get("usage");
-    if (!usage || usage.month !== month) usage = { month, textCalls: 0, textChars: 0, imgCalls: 0, imgChars: 0 };
-    usage[kind + "Calls"] += calls;
-    usage[kind + "Chars"] += chars;
+    if (!usage || usage.month !== month) usage = { month };
+    for (const [k, v] of Object.entries(add)) usage[k] = (usage[k] || 0) + v;
     await browser.storage.local.set({ usage });
   });
 }
 
-async function callPapago(text, source, target, id, key) {
-  const res = await fetch(ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-      "X-NCP-APIGW-API-KEY-ID": id,
-      "X-NCP-APIGW-API-KEY": key,
-    },
-    body: new URLSearchParams({ source, target, text }),
-  });
-  if (!res.ok) throw new Error(`Papago ${res.status}: ${await res.text()}`);
-  const out = (await res.json()).message.result.translatedText;
-  bump("text", 1, text.length);
+// 글자 수/개수 제한에 맞춰 나눠서 보냄
+function chunks(texts, maxItems, maxChars) {
+  const out = [];
+  for (let i = 0; i < texts.length; ) {
+    const part = [];
+    let n = 0;
+    while (i < texts.length && part.length < maxItems && (n + texts[i].length <= maxChars || !part.length)) {
+      n += texts[i].length;
+      part.push(texts[i++]);
+    }
+    out.push(part);
+  }
   return out;
 }
 
-async function translate(texts, source, target) {
-  const { keyId, keySecret } = await browser.storage.local.get(["keyId", "keySecret"]);
-  if (!keyId || !keySecret) throw new Error("API 키가 없습니다 (확장 아이콘 → 키 입력)");
-  const k = (t) => `${source}|${target}|${t}`;
-  const clean = texts.map((t) => t.replace(/\s+/g, " ").trim());
-  const todo = [...new Set(clean.filter((t) => !cache.has(k(t))))];
+// ---------- Microsoft Translator (Azure, F0 무료 등급) ----------
+const MS_TO = { ko: "ko", en: "en", ja: "ja", "zh-CN": "zh-Hans", "zh-TW": "zh-Hant" };
 
-  if (todo.length) {
-    // 한 번에 묶어서 호출(줄바꿈 구분) → 개수가 안 맞으면 개별 호출로 대체
-    let out = null;
-    try {
-      out = (await callPapago(todo.join("\n"), source, target, keyId, keySecret)).split("\n");
-    } catch (e) {
-      if (todo.length === 1) throw e;
+async function ms(texts, source, target) {
+  const { msKey, msRegion } = await browser.storage.local.get(["msKey", "msRegion"]);
+  if (!msKey) throw new Error("Microsoft Translator 키가 없습니다 (확장 설정에서 키 입력)");
+  const out = [];
+  // 요청당 최대 1000개 / 5만 자. from은 비워서 자동 감지
+  for (const part of chunks(texts, 1000, 45000)) {
+    const res = await fetch(MS + "&to=" + (MS_TO[target] || target), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Ocp-Apim-Subscription-Key": msKey,
+        ...(msRegion ? { "Ocp-Apim-Subscription-Region": msRegion } : {}),
+      },
+      body: JSON.stringify(part.map((Text) => ({ Text }))),
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      const code = (body.match(/"code":\s*(\d+)/) || [])[1] || "";
+      if (code === "403001") throw new Error("Microsoft 무료 한도(이번 달 200만 자)를 다 썼습니다. 다음 달에 초기화돼요.");
+      if (res.status === 401) throw new Error("Microsoft 키 또는 지역(region)이 올바르지 않습니다");
+      if (res.status === 429) throw new Error("Microsoft 요청이 너무 많습니다. 잠시 후 다시 시도하세요.");
+      throw new Error(`Microsoft ${res.status}: ${body}`);
     }
-    if (!out || out.length !== todo.length) {
-      out = [];
-      for (const t of todo) out.push(await callPapago(t, source, target, keyId, keySecret));
-    }
-    todo.forEach((t, i) => cache.set(k(t), out[i]));
+    out.push(...(await res.json()).map((r) => r.translations[0].text));
+    bump({ msChars: part.reduce((s, t) => s + t.length, 0) });
   }
-  return clean.map((t) => cache.get(k(t)));
+  return out;
 }
 
+// ---------- DeepL (API Developer 플랜: 평생 100만 자, 초기화 안 됨 → 예비용) ----------
+const DEEPL_TARGET = { ko: "KO", en: "EN-US", ja: "JA", "zh-CN": "ZH-HANS", "zh-TW": "ZH-HANT" };
 
-// 화면 번역: 화면을 캡처해 1960px 이하 JPEG로 줄인 뒤 Papago Image Translation 호출,
-// 응답의 블록별 번역문 + 좌표로 오버레이 박스 목록을 만들어 돌려준다.
-const IMG_ENDPOINT = "https://papago.apigw.ntruss.com/image-to-image/v1/translate";
+async function deeplFetch(path, init = {}) {
+  const { deeplKey } = await browser.storage.local.get("deeplKey");
+  if (!deeplKey) throw new Error("DeepL API 키가 없습니다 (확장 설정에서 키 입력)");
+  const res = await fetch(DEEPL + path, {
+    ...init,
+    headers: { Authorization: "DeepL-Auth-Key " + deeplKey, ...(init.headers || {}) },
+  });
+  if (res.status === 456) throw new Error("DeepL 한도(평생 100만 자)를 다 썼습니다. 초기화되지 않아요.");
+  if (res.status === 403) throw new Error("DeepL 키가 올바르지 않습니다");
+  if (res.status === 429) throw new Error("DeepL 요청이 너무 많습니다. 잠시 후 다시 시도하세요.");
+  if (!res.ok) throw new Error(`DeepL ${res.status}: ${await res.text()}`);
+  return res.json();
+}
+
+async function deepl(texts, source, target) {
+  const out = [];
+  // 요청당 최대 50개 / 128KB. source_lang은 비워서 자동 감지
+  for (const part of chunks(texts, 50, 20000)) {
+    const data = await deeplFetch("/translate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: part, target_lang: DEEPL_TARGET[target] || target.toUpperCase() }),
+    });
+    out.push(...data.translations.map((t) => t.text));
+  }
+  return out;
+}
+
+// ---------- 내 PC 모델 서버 (선택) ----------
+// POST {localUrl} {texts, source, target} -> {translations: [...]}
+async function local(texts, source, target) {
+  const { localUrl, localToken } = await browser.storage.local.get(["localUrl", "localToken"]);
+  if (!localUrl) throw new Error("내 PC 모델 주소가 없습니다");
+  const res = await fetch(localUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(localToken ? { "X-Token": localToken } : {}) },
+    body: JSON.stringify({ texts, source, target }),
+  });
+  if (!res.ok) throw new Error(`내 PC 모델 ${res.status}: ${await res.text()}`);
+  const { translations } = await res.json();
+  if (!Array.isArray(translations) || translations.length !== texts.length) throw new Error("내 PC 모델 응답 개수 불일치");
+  return translations;
+}
+
+const ENGINES = { ms, deepl, local };
+
+async function runEngine(texts, source, target) {
+  const { engine } = await browser.storage.local.get("engine");
+  const first = ENGINES[engine] ? engine : "ms";
+  // 고른 엔진 → Microsoft → DeepL 순서로 시도 (DeepL은 평생 한도라 마지막)
+  const order = [...new Set([first, "ms", "deepl"])];
+  let firstErr = null;
+  for (const name of order) {
+    try {
+      return await ENGINES[name](texts, source, target);
+    } catch (e) {
+      console.warn(`[Live Translate] ${name} 실패:`, e);
+      firstErr = firstErr || e;
+    }
+  }
+  throw firstErr;
+}
+
+async function translate(texts, source, target) {
+  const k = (t) => `${target}|${t}`;
+  const clean = texts.map((t) => t.replace(/\s+/g, " ").trim());
+  const todo = [...new Set(clean.filter((t) => t && !cache.has(k(t))))];
+  if (todo.length) {
+    const out = await runEngine(todo, source, target);
+    bump({ textCalls: 1, textChars: todo.reduce((s, t) => s + t.length, 0) });
+    todo.forEach((t, i) => cache.set(k(t), out[i]));
+  }
+  return clean.map((t) => cache.get(k(t)) || "");
+}
+
+// ---------- 화면 번역: 캡처 -> OCR(Tesseract, 확장 안에서 무료) -> 텍스트 번역 -> 박스 목록 ----------
+const OCR_LANG = { en: "eng", ja: "jpn+eng", "zh-CN": "chi_sim+eng", ko: "kor+eng" };
+let ocr = null; // {lang, worker}
+
+async function ocrWorker(lang) {
+  if (ocr && ocr.lang === lang) return ocr.worker;
+  if (ocr) await ocr.worker.terminate();
+  const base = browser.runtime.getURL("lib/");
+  const worker = await Tesseract.createWorker(lang, 1, {
+    workerPath: base + "worker.min.js",
+    corePath: base, // simd 지원 여부에 따라 tesseract-core(-simd)-lstm.wasm.js 자동 선택
+    langPath: base + "lang",
+    gzip: true,
+    workerBlobURL: false,
+    cacheMethod: "none", // 언어 파일이 확장 안에 있으니 IndexedDB 캐시 불필요
+  });
+  ocr = { lang, worker };
+  return worker;
+}
 
 async function shot(sender) {
-  const o = { format: "jpeg", quality: 90 };
+  const o = { format: "png" };
   try {
     return await browser.tabs.captureVisibleTab(sender.tab.windowId, o);
   } catch (e) {
@@ -71,30 +172,48 @@ async function shot(sender) {
 }
 
 async function translateScreen(m) {
-  const { keyId, keySecret } = await browser.storage.local.get(["keyId", "keySecret"]);
-  if (!keyId || !keySecret) throw new Error("API 키가 없습니다 (확장 설정에서 키 입력)");
-
   const bmp = await createImageBitmap(await (await fetch(m.dataUrl)).blob());
-  const k = Math.min(1, 1960 / Math.max(bmp.width, bmp.height));
+  const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
   const c = document.createElement("canvas");
   c.width = Math.max(1, Math.round(bmp.width * k));
   c.height = Math.max(1, Math.round(bmp.height * k));
   const g = c.getContext("2d", { willReadFrequently: true });
   g.drawImage(bmp, 0, 0, c.width, c.height);
-  const blob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.9));
 
-  const fd = new FormData();
-  fd.append("source", "auto");
-  fd.append("target", m.target);
-  fd.append("image", blob, "screen.jpg");
-  const res = await fetch(IMG_ENDPOINT, {
-    method: "POST",
-    headers: { "X-NCP-APIGW-API-KEY-ID": keyId, "X-NCP-APIGW-API-KEY": keySecret },
-    body: fd,
-  });
-  if (!res.ok) throw new Error(`Papago Image ${res.status}: ${await res.text()}`);
-  const data = (await res.json()).data;
-  bump("img", 1, (data.sourceText || "").length);
+  const worker = await ocrWorker(OCR_LANG[m.source] || "eng");
+  const { data } = await worker.recognize(c, {}, { blocks: true, text: false });
+
+  // 문단 단위로 묶어 번역 (줄 단위보다 문맥이 살아서 번역 품질이 좋음)
+  // Tesseract가 떨어진 글 덩어리를 한 문단으로 합칠 때가 있어서,
+  // 줄 간격이 크거나 글자 크기가 확 바뀌면 새 문단으로 나눈다.
+  const groups = [];
+  for (const b of data.blocks || [])
+    for (const p of b.paragraphs || []) {
+      let cur = null;
+      for (const l of p.lines || []) {
+        if (l.confidence < 50 || !/\p{L}/u.test(l.text)) continue;
+        const h = l.bbox.y1 - l.bbox.y0;
+        const prev = cur && cur[cur.length - 1];
+        const ph = prev && prev.bbox.y1 - prev.bbox.y0;
+        if (!prev || l.bbox.y0 - prev.bbox.y1 > 0.8 * ph || Math.abs(h - ph) > 0.35 * ph) groups.push((cur = []));
+        cur.push(l);
+      }
+    }
+  // 공백 없는 언어(일본어/중국어)는 줄을 붙여서, 나머지는 띄어서 합침
+  const cjk = /^(ja|zh)/.test(m.source);
+  const paras = [];
+  for (const lines of groups) {
+    let text = lines.map((l) => l.text.trim()).join(cjk ? "" : " ");
+    // Tesseract는 일본어/중국어 글자 사이에 공백을 넣음 → 한자/가나 사이 공백 제거
+    if (cjk) text = text.replace(/(?<=[　-ヿ一-鿿＀-￯])\s+(?=[　-ヿ一-鿿＀-￯])/g, "");
+    if (text.replace(/[^\p{L}\p{N}]/gu, "").length < 2) continue;
+    if (m.target === "ko" && /[가-힣]/.test(text) && !/[A-Za-z぀-ヿ一-鿿]/.test(text)) continue;
+    paras.push({ lines, text });
+  }
+  if (!paras.length) return [];
+
+  const tr = await translate(paras.map((p) => p.text), m.source, m.target);
+  bump({ imgCalls: 1 });
 
   // 캡처 이미지 좌표 -> 화면(CSS px) 좌표
   const kx = m.cssW / c.width;
@@ -104,46 +223,43 @@ async function translateScreen(m) {
     return [d[0], d[1], d[2]];
   };
   const boxes = [];
-  for (const b of data.blocks || []) {
-    if (!b.targetText || !b.lines || !b.lines.length) continue;
-    const xs = [];
-    const ys = [];
-    let lhSum = 0;
-    for (const l of b.lines) {
-      for (const p of [l.LT, l.RT, l.LB, l.RB]) {
-        xs.push(p.x);
-        ys.push(p.y);
-      }
-      lhSum += Math.max(l.LB.y - l.LT.y, l.RB.y - l.RT.y);
-    }
-    const x0 = Math.min(...xs);
-    const x1 = Math.max(...xs);
-    const y0 = Math.min(...ys);
-    const y1 = Math.max(...ys);
-    // 박스 안쪽 모서리 색을 평균 내 배경색으로 사용
-    const pts = [px(x0 + 2, y0 + 2), px(x1 - 2, y0 + 2), px(x0 + 2, y1 - 2), px(x1 - 2, y1 - 2)];
-    const avg = [0, 1, 2].map((i) => Math.round(pts.reduce((s, p) => s + p[i], 0) / pts.length));
+  paras.forEach((p, i) => {
+    if (!tr[i]) return;
+    const x0 = Math.min(...p.lines.map((l) => l.bbox.x0));
+    const x1 = Math.max(...p.lines.map((l) => l.bbox.x1));
+    const y0 = Math.min(...p.lines.map((l) => l.bbox.y0));
+    const y1 = Math.max(...p.lines.map((l) => l.bbox.y1));
+    const lh = p.lines.reduce((s, l) => s + (l.bbox.y1 - l.bbox.y0), 0) / p.lines.length;
+    // 박스 바깥 살짝 모서리 색을 평균 내 배경색으로 사용
+    const pts = [px(x0 - 2, y0 - 2), px(x1 + 2, y0 - 2), px(x0 - 2, y1 + 2), px(x1 + 2, y1 + 2)];
+    const avg = [0, 1, 2].map((j) => Math.round(pts.reduce((s, q) => s + q[j], 0) / pts.length));
     const lum = 0.299 * avg[0] + 0.587 * avg[1] + 0.114 * avg[2];
     boxes.push({
       x: x0 * kx,
       y: y0 * ky,
       w: (x1 - x0) * kx,
       h: (y1 - y0) * ky,
-      lh: (lhSum / b.lines.length) * ky,
-      text: b.targetText,
+      lh: lh * ky,
+      text: tr[i],
       bg: `rgb(${avg.join(",")})`,
       fg: lum > 140 ? "#111" : "#fff",
     });
-  }
-  return { boxes, img: data.renderedImage || "" };
+  });
+  return boxes;
+}
+
+async function usage() {
+  const d = await deeplFetch("/usage");
+  return { used: d.character_count, limit: d.character_limit };
 }
 
 browser.runtime.onMessage.addListener((m, sender) => {
-  const fail = (e) => ({ ok: false, error: String(e.message || e) });
+  const fail = (e) => ({ ok: false, error: String((e && e.message) || e) });
   if (m.type === "translate")
     return translate(m.texts, m.source, m.target).then((r) => ({ ok: true, r }), fail);
   if (m.type === "shot")
     return shot(sender).then((dataUrl) => ({ ok: true, dataUrl }), fail);
   if (m.type === "screen")
-    return translateScreen(m).then((r) => ({ ok: true, boxes: r.boxes, img: r.img }), fail);
+    return translateScreen(m).then((boxes) => ({ ok: true, boxes }), fail);
+  if (m.type === "usage") return usage().then((r) => ({ ok: true, ...r }), fail);
 });

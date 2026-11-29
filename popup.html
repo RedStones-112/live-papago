@@ -7,26 +7,40 @@
   .chk { display: flex; gap: 8px; align-items: center; }
   .chk input { width: auto; margin: 0; }
   small { color: #666; }
+  h4 { margin: 14px 0 2px; }
   #usage { background: #f3f3f3; border-radius: 8px; padding: 10px; margin: 10px 0; line-height: 1.6; }
   #err { color: #c00; word-break: break-all; font-size: 12px; }
 </style>
-<label class="chk"><input type="checkbox" id="auto"> 모든 페이지 자동 번역 (비용↑, 기본은 끔)</label>
-<small>끄면 화면 오른쪽 아래 버튼으로 필요한 페이지/이미지만 번역합니다.</small>
-<label class="chk"><input type="checkbox" id="boxMode"> 화면 번역을 글자 박스로 표시</label>
-<small>끄면(기본) Papago가 만든 번역 이미지를 글자 영역에 덮어 배경이 자연스럽습니다. 어색하면 켜세요.</small>
+<label class="chk"><input type="checkbox" id="auto"> 모든 페이지 자동 번역 (무료 한도 빨리 씀, 기본은 끔)</label>
+<small>끄면 화면 오른쪽 끝 버튼으로 필요한 페이지/화면만 번역합니다.</small>
 <select id="source">
   <option value="en">영어</option><option value="ja">일본어</option>
-  <option value="zh-CN">중국어(간체)</option><option value="zh-TW">중국어(번체)</option>
-  <option value="es">스페인어</option><option value="fr">프랑스어</option>
-  <option value="de">독일어</option><option value="ru">러시아어</option>
+  <option value="zh-CN">중국어(간체)</option>
   <option value="ko">한국어</option>
 </select>
+<small>원문 언어는 📷 화면 번역의 글자 인식(OCR)에 쓰입니다. 텍스트 번역은 언어를 자동 감지합니다.</small>
 <select id="target">
   <option value="ko">→ 한국어</option><option value="en">→ 영어</option>
   <option value="ja">→ 일본어</option>
 </select>
-<input id="keyId" placeholder="NCP Client ID (API-KEY-ID)">
-<input id="keySecret" type="password" placeholder="NCP Client Secret (API-KEY)">
+<select id="engine">
+  <option value="ms">엔진: Microsoft (매달 200만 자 무료)</option>
+  <option value="deepl">엔진: DeepL (평생 100만 자)</option>
+  <option value="local">엔진: 내 PC 모델</option>
+</select>
+<small>고른 엔진이 실패하면 Microsoft → DeepL 순서로 자동 대체합니다.</small>
+
+<h4>Microsoft Translator (F0 무료 등급)</h4>
+<input id="msKey" type="password" placeholder="키 (KEY 1 또는 KEY 2)">
+<input id="msRegion" placeholder="지역 (예: koreacentral, 전역 리소스면 비움)">
+
+<h4>DeepL</h4>
+<input id="deeplKey" type="password" placeholder="DeepL API 키 (끝이 :fx)">
+
+<h4>내 PC 모델 (선택)</h4>
+<input id="localUrl" placeholder="주소 (예: http://192.168.0.10:8766/translate)">
+<input id="localToken" type="password" placeholder="토큰 (선택)">
+
 <div id="usage"></div>
 <div id="err"></div>
 <script src="popup.js"></script>

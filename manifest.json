@@ -1,14 +1,15 @@
 {
   "manifest_version": 2,
-  "name": "Live Papago",
-  "version": "0.5.0",
-  "description": "웹 서핑 중 페이지를 파파고 API로 실시간 번역 (Firefox)",
-  "browser_specific_settings": { "gecko": { "id": "live-papago@personal.local" } },
-  "permissions": ["storage", "<all_urls>","https://papago.apigw.ntruss.com/*", "https://naveropenapi.apigw.ntruss.com/*"],
-  "background": { "scripts": ["background.js"] },
+  "name": "Live Translate",
+  "version": "0.6.0",
+  "description": "웹 서핑 중 페이지/화면을 그 자리에서 번역 (Microsoft Translator 무료 등급 + 내장 OCR, Firefox)",
+  "browser_specific_settings": { "gecko": { "id": "live-papago@personal.local", "strict_min_version": "102.0" } },
+  "permissions": ["storage", "<all_urls>", "https://api.cognitive.microsofttranslator.com/*", "https://api-free.deepl.com/*"],
+  "content_security_policy": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+  "background": { "scripts": ["lib/tesseract.min.js", "background.js"] },
   "content_scripts": [
     { "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_idle", "all_frames": true }
   ],
   "options_ui": { "page": "popup.html", "open_in_tab": true },
-  "browser_action": { "default_popup": "popup.html", "default_title": "Live Papago" }
+  "browser_action": { "default_popup": "popup.html", "default_title": "Live Translate" }
 }

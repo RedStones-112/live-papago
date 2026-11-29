@@ -79,7 +79,7 @@
         target: cfg.target,
       });
       if (!res || !res.ok) {
-        console.warn("[Live Papago]", res && res.error);
+        console.warn("[Live Translate]", res && res.error);
         browser.storage.local.set({ lastError: (res && res.error) || "알 수 없는 오류" });
         flash(btnText, "⚠ 오류 (설정 확인)");
         return;
@@ -132,15 +132,19 @@
   let btnScr = null;
   let busy = false;
 
+  // 오른쪽 가장자리에 붙는 작은 아이콘 버튼 (화면을 최대한 덜 가리도록)
   const BTN =
-    "all:initial;display:block;background:#03c75a;color:#fff;font:600 14px sans-serif;" +
-    "padding:10px 14px;border-radius:22px;box-shadow:0 2px 8px #0006;cursor:pointer;" +
-    "margin-top:8px;text-align:center;";
+    "all:initial;display:block;background:#03c75a;color:#fff;font:600 12px sans-serif;" +
+    "min-width:30px;height:30px;padding:0 6px;box-sizing:border-box;border-radius:15px 0 0 15px;" +
+    "box-shadow:0 1px 4px #0005;cursor:pointer;margin-top:4px;text-align:center;opacity:.6;" +
+    "white-space:nowrap;margin-left:auto;";
 
   function makeFab() {
     if (fab || window !== window.top) return;
     fab = document.createElement("div");
-    fab.style.cssText = "position:fixed;right:12px;bottom:90px;z-index:2147483647;";
+    fab.style.cssText = "position:fixed;right:0;bottom:90px;z-index:2147483647;display:flex;flex-direction:column;align-items:flex-end;";
+    fab.addEventListener("pointerenter", () => fab.querySelectorAll("button").forEach((b) => (b.style.opacity = "1")));
+    fab.addEventListener("pointerleave", () => fab.querySelectorAll("button").forEach((b) => (b.style.opacity = ".6")));
     btnText = document.createElement("button");
     btnScr = document.createElement("button");
     btnText.style.cssText = BTN;
@@ -159,14 +163,17 @@
 
   function updateFab() {
     if (!fab) return;
-    btnText.textContent = screenMode
-      ? "🌐 텍스트 번역 정지됨"
+    // 평소엔 아이콘만, 설명은 툴팁(title)으로
+    btnText.textContent = screenMode ? "⏸" : cfg.auto ? "🔄" : pageOn ? "✖" : "🌐";
+    btnText.title = screenMode
+      ? "텍스트 번역 정지됨"
       : cfg.auto
-      ? "🌐 자동 번역 중"
+      ? "자동 번역 중"
       : pageOn
-      ? "🌐 번역 끄기"
-      : "🌐 이 페이지 번역";
-    btnScr.textContent = overlay ? "✖ 번역 지우기" : "📷 화면 번역";
+      ? "번역 끄기"
+      : "이 페이지 번역";
+    btnScr.textContent = overlay ? "🧹" : "📷";
+    btnScr.title = overlay ? "번역 지우기" : "화면 번역";
   }
 
   function flash(btn, msg) {
@@ -200,12 +207,14 @@
     fab.style.visibility = "";
     if (!shot || !shot.ok) return fail(shot);
     // 2) 한 장만 번역 요청 (호출 1회)
-    btnScr.textContent = "번역 중…";
+    btnScr.textContent = "⏳";
+    btnScr.title = "글자 인식 + 번역 중… (처음엔 OCR 준비로 조금 걸림)";
     const res = await browser.runtime.sendMessage({
       type: "screen",
       dataUrl: shot.dataUrl,
       cssW: innerWidth,
       cssH: innerHeight,
+      source: cfg.source,
       target: cfg.target,
     });
     busy = false;
@@ -215,7 +224,7 @@
       sync();
       return flash(btnScr, "번역할 글자를 못 찾음");
     }
-    drawOverlay(res.boxes, res.img);
+    drawOverlay(res.boxes);
   }
 
   function fail(res) {
@@ -224,32 +233,18 @@
     sync();
     fab.style.visibility = "";
     const err = (res && res.error) || "알 수 없는 오류";
-    console.warn("[Live Papago]", err);
+    console.warn("[Live Translate]", err);
     browser.storage.local.set({ lastError: err });
     flash(btnScr, "⚠ 실패 (설정에서 오류 확인)");
   }
 
-  function drawOverlay(boxes, img) {
+  function drawOverlay(boxes) {
     overlay = document.createElement("div");
     overlay.style.cssText =
       "position:absolute;left:0;top:0;width:0;height:0;z-index:2147483646;pointer-events:none;";
     const sx = window.scrollX;
     const sy = window.scrollY;
-    // Papago가 돌려준 번역 이미지(원문 글자 제거 + 번역문 삽입)를 글자 영역만 잘라서 덮는다 -> 배경 박스 없음
-    const useImg = !!img && !cfg.boxMode;
-    if (useImg) overlay.style.setProperty("--ph", `url(data:image/png;base64,${img})`);
     for (const b of boxes) {
-      if (useImg) {
-        const P = 4;
-        const d = document.createElement("div");
-        d.style.cssText =
-          `position:absolute;left:${b.x + sx - P}px;top:${b.y + sy - P}px;` +
-          `width:${b.w + 2 * P}px;height:${b.h + 2 * P}px;background-image:var(--ph);` +
-          `background-repeat:no-repeat;background-size:${innerWidth}px ${innerHeight}px;` +
-          `background-position:${-(b.x - P)}px ${-(b.y - P)}px;pointer-events:none;`;
-        overlay.appendChild(d);
-        continue;
-      }
       let fs = Math.max(9, Math.min(40, b.lh * 0.8));
       const need = () => Math.ceil((b.text.length * fs) / Math.max(b.w, 1)) * fs * 1.2;
       while (need() > b.h * 1.05 && fs > 9) fs -= 1;
@@ -267,8 +262,8 @@
 
   // ---------- 설정 ----------
   const load = () =>
-    browser.storage.local.get(["auto", "source", "target", "boxMode"]).then((s) => {
-      cfg = { auto: !!s.auto, source: s.source || "en", target: s.target || "ko", boxMode: !!s.boxMode };
+    browser.storage.local.get(["auto", "source", "target"]).then((s) => {
+      cfg = { auto: !!s.auto, source: s.source || "en", target: s.target || "ko" };
       sync();
     });
   makeFab();
