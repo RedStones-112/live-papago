@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>direct test</title><pre id="o"></pre>
+<script type="module">
+const o = document.getElementById("o");
+const w = new Worker("../direct-worker.mjs", { type: "module" });
+let n = 0, pend = {};
+w.onmessage = ({ data: { id, result, error } }) => { const p = pend[id]; delete pend[id]; error ? p.rej(new Error(error.message)) : p.res(result); };
+const call = (name, ...args) => new Promise((res, rej) => { pend[++n] = { res, rej }; w.postMessage({ id: n, name, args }); });
+window.call = call;
+const base = new URL("../", location.href).href;
+try {
+  window.initInfo = await call("init", { base });
+  o.textContent = "init " + JSON.stringify(window.initInfo);
+} catch (e) { o.textContent = "ERR " + e.message; window.initErr = e.message; }
+window.ready = true;
+</script>

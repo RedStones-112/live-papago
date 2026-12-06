@@ -1,12 +1,12 @@
 {
   "manifest_version": 2,
   "name": "Live Translate",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "웹 서핑 중 페이지/화면을 그 자리에서 번역 (폰 안에서 번역하는 온디바이스 엔진 + 내장 OCR, Firefox)",
   "browser_specific_settings": { "gecko": { "id": "live-papago@personal.local", "strict_min_version": "102.0" } },
   "permissions": ["storage", "<all_urls>", "https://api.cognitive.microsofttranslator.com/*", "https://api-free.deepl.com/*"],
   "content_security_policy": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
-  "background": { "scripts": ["lib/tesseract.min.js", "device.js", "background.js"] },
+  "background": { "scripts": ["lib/tesseract.min.js", "device.js", "direct.js", "background.js"] },
   "content_scripts": [
     { "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_idle", "all_frames": true }
   ],

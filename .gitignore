@@ -3,3 +3,5 @@ pt/
 .DS_Store
 Thumbs.db
 models/
+models-direct/
+lib/direct/
