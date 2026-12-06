@@ -254,80 +254,97 @@
 
   const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 80)));
 
+  // 백그라운드가 응답하지 않아도 버튼이 영원히 잠기지 않도록 시간 제한을 둔다
+  const ask = (msg, ms = 90000) =>
+    Promise.race([
+      browser.runtime.sendMessage(msg),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("응답이 없어 중단했습니다 (확장을 다시 로드해 보세요)")), ms)),
+    ]);
+
+  const screenMsg = (dataUrl, extra) => ({
+    type: "screen",
+    dataUrl,
+    cssW: innerWidth,
+    cssH: innerHeight,
+    source: cfg.source,
+    target: cfg.target,
+    vertical: cfg.vertical,
+    ...extra,
+  });
+
   async function onScreenBtn() {
-    if (overlay) return clearOverlay();
+    if (overlay || liveOn) return clearOverlay(); // 자동 모드 중이면 📷는 끄기 버튼
     if (busy) return;
     busy = true;
-    // 0) 텍스트 번역을 끄고 원문으로 복원한 뒤 캡처 (번역된 글자를 또 번역하면 이중 과금)
-    screenMode = true;
-    pageOn = false;
-    sync();
-    // 1) 버튼을 잠깐 숨기고 화면 캡처
-    fab.style.visibility = "hidden";
-    await nextFrame();
-    const shot = await browser.runtime.sendMessage({ type: "shot" });
-    fab.style.visibility = "";
-    if (!shot || !shot.ok) return fail(shot);
-    // 2) 한 장만 번역 요청 (호출 1회)
-    btnScr.textContent = "⏳";
-    btnScr.title = "글자 인식 + 번역 중… (처음엔 OCR 준비로 조금 걸림)";
-    const res = await browser.runtime.sendMessage({
-      type: "screen",
-      dataUrl: shot.dataUrl,
-      cssW: innerWidth,
-      cssH: innerHeight,
-      source: cfg.source,
-      target: cfg.target,
-      vertical: cfg.vertical,
-    });
-    busy = false;
-    if (!res || !res.ok) return fail(res);
-    if (!res.boxes.length) {
-      screenMode = false;
+    try {
+      // 0) 텍스트 번역을 끄고 원문으로 복원한 뒤 캡처 (번역된 글자를 또 번역하면 이중 과금)
+      screenMode = true;
+      pageOn = false;
       sync();
-      return flash(btnScr, "번역할 글자를 못 찾음");
+      // 1) 버튼을 잠깐 숨기고 화면 캡처
+      fab.style.visibility = "hidden";
+      await nextFrame();
+      let shot;
+      try {
+        shot = await ask({ type: "shot" });
+      } finally {
+        fab.style.visibility = "";
+      }
+      if (!shot || !shot.ok) throw shot;
+      // 2) 한 장만 번역 요청 (호출 1회)
+      btnScr.textContent = "⏳";
+      btnScr.title = "글자 인식 + 번역 중… (처음엔 OCR 준비로 조금 걸림)";
+      const res = await ask(screenMsg(shot.dataUrl));
+      if (!res || !res.ok) throw res;
+      if (!res.boxes.length) {
+        screenMode = false;
+        sync();
+        return flash(btnScr, "번역할 글자를 못 찾음");
+      }
+      drawOverlay(res.boxes);
+    } catch (e) {
+      fail(e);
+    } finally {
+      busy = false;
     }
-    drawOverlay(res.boxes);
   }
 
   // ---------- ⏱ 자동 화면 번역: 이전 번역이 끝난 뒤 3초 후 다시 캡처 -> 번역 ----------
+  let liveGen = 0; // 끄고 다시 켰을 때 이전 회차의 늦은 결과가 섞이지 않게 하는 세대 번호
+
   async function toggleLive() {
     if (liveOn) return clearOverlay();
     if (busy) return;
     liveOn = true;
+    liveGen++;
     liveHasResult = false;
     screenMode = true; // 텍스트 번역 정지 (번역된 글자를 또 번역하지 않도록)
     pageOn = false;
     sync();
-    liveTick();
+    liveTick(liveGen);
   }
 
-  async function liveTick() {
-    if (!liveOn) return;
-    if (document.hidden) return (liveTimer = setTimeout(liveTick, LIVE_MS)); // 안 보이는 탭에선 쉼
-    busy = true;
+  async function liveTick(gen) {
+    if (!liveOn || gen !== liveGen) return;
+    if (document.hidden) return (liveTimer = setTimeout(() => liveTick(gen), LIVE_MS)); // 안 보이는 탭에선 쉼
+    // 자동 모드의 진행 중 회차는 busy를 쓰지 않는다 (끄는 순간 버튼이 바로 다시 동작하도록)
+    let failed = null;
     try {
       // 이전 번역 박스를 숨기고 캡처 (번역된 글자를 다시 인식하지 않도록)
       if (overlay) overlay.style.visibility = "hidden";
       fab.style.visibility = "hidden";
       await nextFrame();
-      const shot = await browser.runtime.sendMessage({ type: "shot", live: true });
-      fab.style.visibility = "";
-      if (overlay) overlay.style.visibility = "";
-      if (!liveOn) return;
+      let shot;
+      try {
+        shot = await ask({ type: "shot", live: true });
+      } finally {
+        fab.style.visibility = "";
+        if (overlay) overlay.style.visibility = "";
+      }
+      if (!liveOn || gen !== liveGen) return;
       if (!shot || !shot.ok) throw shot;
-      const res = await browser.runtime.sendMessage({
-        type: "screen",
-        dataUrl: shot.dataUrl,
-        cssW: innerWidth,
-        cssH: innerHeight,
-        source: cfg.source,
-        target: cfg.target,
-        live: true,
-        vertical: cfg.vertical,
-        skipIfSame: liveHasResult,
-      });
-      if (!liveOn) return;
+      const res = await ask(screenMsg(shot.dataUrl, { live: true, skipIfSame: liveHasResult }));
+      if (!liveOn || gen !== liveGen) return;
       if (!res || !res.ok) throw res;
       liveHasResult = true;
       if (res.unchanged) {
@@ -339,13 +356,13 @@
       }
       updateFab();
     } catch (e) {
-      fab.style.visibility = "";
-      busy = false;
-      clearOverlay();
-      return fail(e);
+      failed = e || new Error("알 수 없는 오류");
     }
-    busy = false;
-    liveTimer = setTimeout(liveTick, LIVE_MS);
+    if (failed) {
+      clearOverlay();
+      return fail(failed);
+    }
+    if (liveOn && gen === liveGen) liveTimer = setTimeout(() => liveTick(gen), LIVE_MS);
   }
 
   function fail(res) {
