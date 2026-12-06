@@ -220,8 +220,8 @@ async function translateScreen(m) {
     return null; // 변화 없음
   }
   lastThumb = null;
-  // 자동 모드는 OCR 해상도를 낮춰 속도 우선 (OCR 시간은 픽셀 수에 비례)
-  const k = Math.min(1, (m.live ? 1800 : 2400) / Math.max(bmp.width, bmp.height));
+  // 해상도를 낮추면 작은 글자/테두리 글자를 놓치므로 자동 모드도 같은 해상도 (대신 변화 없는 화면은 건너뜀)
+  const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
   const c = document.createElement("canvas");
   c.width = Math.max(1, Math.round(bmp.width * k));
   c.height = Math.max(1, Math.round(bmp.height * k));

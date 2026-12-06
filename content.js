@@ -143,11 +143,19 @@
   let btnScr = null;
   let busy = false;
   let btnLive = null;
+  let btnLang = null; // 원문 언어 전환 (EN→JA→ZH→KO)
   let btnVert = null; // ↔/↕ 글 방향(가로쓰기/세로쓰기) 전환: 화면 번역(OCR)에 적용
   let liveOn = false; // ⏱ 3초마다 자동 화면 번역 (온디바이스 전용이라 횟수 제한 없음)
   let liveTimer = null;
   let liveHasResult = false; // 이번 자동 모드에서 한 번이라도 결과를 받았는지 (변화 없음 건너뛰기 조건)
   const LIVE_MS = 3000;
+
+  const LANGS = [
+    { code: "en", short: "EN", name: "영어" },
+    { code: "ja", short: "JA", name: "일본어" },
+    { code: "zh-CN", short: "ZH", name: "중국어(간체)" },
+    { code: "ko", short: "KO", name: "한국어" },
+  ];
 
   // 오른쪽 가장자리에 붙는 작은 아이콘 버튼 (화면을 최대한 덜 가리도록)
   const BTN =
@@ -169,6 +177,12 @@
     btnLive = document.createElement("button");
     btnLive.style.cssText = BTN;
     btnLive.addEventListener("click", toggleLive);
+    btnLang = document.createElement("button");
+    btnLang.style.cssText = BTN;
+    btnLang.addEventListener("click", () => {
+      const i = LANGS.findIndex((l) => l.code === cfg.source);
+      browser.storage.local.set({ source: LANGS[(i + 1) % LANGS.length].code, lastError: "" });
+    });
     btnVert = document.createElement("button");
     btnVert.style.cssText = BTN;
     btnVert.addEventListener("click", () => browser.storage.local.set({ vertical: !cfg.vertical }));
@@ -179,7 +193,7 @@
       sync();
     });
     btnScr.addEventListener("click", onScreenBtn);
-    fab.append(btnText, btnScr, btnLive, btnVert);
+    fab.append(btnText, btnScr, btnLive, btnVert, btnLang);
     document.documentElement.appendChild(fab);
     updateFab();
   }
@@ -197,6 +211,9 @@
       : "이 페이지 번역";
     btnScr.textContent = overlay ? "🧹" : "📷";
     btnScr.title = overlay ? "번역 지우기" : "화면 번역";
+    const L = LANGS.find((l) => l.code === cfg.source) || LANGS[0];
+    btnLang.textContent = L.short;
+    btnLang.title = `원문 언어: ${L.name} (누르면 변경). 이미지 속 글자 인식(OCR)이 이 언어로 동작합니다`;
     btnVert.textContent = cfg.vertical ? "↕" : "↔";
     btnVert.title = cfg.vertical
       ? "글 방향: 세로쓰기 (누르면 가로쓰기) — 일본어/중국어/한국어만 적용"
