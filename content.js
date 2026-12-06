@@ -227,13 +227,13 @@
   }
 
   // 오류 내용을 화면에 바로 보여줌 (설정 화면까지 안 가도 원인을 알 수 있게)
-  function toast(msg) {
+  function toast(msg, ok) {
     if (window !== window.top) return;
     const d = document.createElement("div");
     d.textContent = "Live Translate: " + msg;
     d.style.cssText =
       "all:initial;display:block;position:fixed;left:8px;right:8px;bottom:8px;z-index:2147483647;" +
-      "background:#300;color:#fff;font:12px/1.4 sans-serif;padding:8px;border-radius:6px;" +
+      "background:" + (ok ? "#063" : "#300") + ";color:#fff;font:12px/1.4 sans-serif;padding:8px;border-radius:6px;" +
       "white-space:normal;word-break:break-all;max-height:40vh;overflow:auto;";
     document.documentElement.appendChild(d);
     setTimeout(() => d.remove(), 10000);
@@ -307,6 +307,7 @@
         return flash(btnScr, "번역할 글자를 못 찾음");
       }
       drawOverlay(res.boxes);
+      if (res.timing) toast(Object.entries(res.timing).map(([k, v]) => `${k} ${(v / 1000).toFixed(1)}초`).join(" · "), true);
     } catch (e) {
       fail(e);
     } finally {

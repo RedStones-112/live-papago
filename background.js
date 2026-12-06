@@ -696,7 +696,12 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
   return res;
 }
 
+let lastTiming = null;
+
 async function translateScreen(m) {
+  const T0 = performance.now();
+  const T = {};
+  const lap = (n, since) => (T[n] = Math.round(performance.now() - since));
   const bmp = await createImageBitmap(await (await fetch(m.dataUrl)).blob());
   let vert = !!m.vertical && !!OCR_LANG_VERT[m.source]; // 사용자가 고른 방향 (검출기가 있으면 자동 판단이 우선)
   const tkey = `${m.source}>${m.target}|${vert ? "v" : "h"}|${bmp.width}x${bmp.height}`;
@@ -717,16 +722,21 @@ async function translateScreen(m) {
 
   // 글자 상자를 먼저 찾는다. 일본어/중국어는 상자 모양으로 가로/세로쓰기를 스스로 판단한다 (방향 버튼을 잘못 두어도 번역되게)
   let textBoxes = null;
+  const tDet = performance.now();
   try {
     textBoxes = await detectBoxes(c, m.live ? 1280 : 1920); // 자동(⏱) 모드는 낮은 해상도로 빠르게, 수동 📷 는 작은 글자까지
   } catch (e) {
     console.warn("[Live Translate] 글자 검출기를 못 써서 전체 화면 OCR로 대체:", e);
   }
+  lap("검출", tDet);
   if (textBoxes && OCR_LANG_VERT[m.source]) {
     const g = guessVertical(textBoxes);
     if (g !== null) vert = g;
   }
+  const tW = performance.now();
   const worker = await ocrWorker((vert ? OCR_LANG_VERT[m.source] : OCR_LANG[m.source]) || "eng");
+  lap("OCR준비", tW);
+  const tOcr = performance.now();
   // 1순위: 찾은 상자를 덩어리로 묶어 읽기. 검출기를 못 쓰면(모델 없음/폰에서 실패) 예전 방식(전체 화면 OCR)으로 대체
   let blocks = null;
   if (textBoxes) {
@@ -740,6 +750,7 @@ async function translateScreen(m) {
       console.warn("[Live Translate] 덩어리 읽기 실패, 전체 화면 OCR로 대체:", e);
     }
   }
+  lap("OCR", tOcr);
   const data = blocks ? { blocks: [] } : (await worker.recognize(c, {}, { blocks: true, text: false })).data;
 
   // 문단 단위로 묶어 번역 (줄 단위보다 문맥이 살아서 번역 품질이 좋음)
@@ -850,7 +861,12 @@ async function translateScreen(m) {
     return [];
   }
 
+  const tTr = performance.now();
   const tr = await translate(paras.map((p) => p.text), m.source, m.target);
+  lap("번역대기", tTr);
+  T["전체"] = Math.round(performance.now() - T0);
+  lastTiming = T;
+  console.log("[Live Translate] 시간(ms)", JSON.stringify(T));
   bump({ imgCalls: 1 });
 
   // 캡처 이미지 좌표 -> 화면(CSS px) 좌표
@@ -918,6 +934,6 @@ browser.runtime.onMessage.addListener((m, sender) => {
   if (m.type === "shot")
     return shot(sender, m.live).then((dataUrl) => ({ ok: true, dataUrl }), fail);
   if (m.type === "screen")
-    return translateScreen(m).then((boxes) => ({ ok: true, unchanged: boxes === null, boxes: boxes || [] }), fail);
+    return translateScreen(m).then((boxes) => ({ ok: true, unchanged: boxes === null, boxes: boxes || [], timing: lastTiming }), fail);
   if (m.type === "usage") return usage().then((r) => ({ ok: true, ...r }), fail);
 });
