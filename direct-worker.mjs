@@ -219,7 +219,66 @@ async function translateZh(t) {
   return outs.join(" ");
 }
 
+// ---------- 글자 영역 검출 (PP-OCRv5 mobile det, DB 방식): 밝기/말풍선 모양과 무관하게 글자 덩어리를 찾는다 ----------
+let det = null;
+async function loadDet() {
+  det = await ort.InferenceSession.create(await buf(MODELS + "det/inference.onnx"), OPT);
+}
+
+// 입력: RGBA(w x h, w/h 는 32 의 배수). 출력: 검출 해상도 좌표의 상자 [{x0,y0,x1,y1,score}]
+async function detect({ data, w, h, thresh = 0.3, boxThresh = 0.5, unclip = 1.5 }) {
+  const px = new Uint8ClampedArray(data);
+  const hw = w * h;
+  const f = new Float32Array(3 * hw);
+  const MEAN = [0.485, 0.456, 0.406];
+  const STD = [0.229, 0.224, 0.225];
+  for (let i = 0; i < hw; i++) {
+    f[i] = (px[i * 4 + 2] / 255 - MEAN[0]) / STD[0]; // PaddleOCR 은 BGR 순서
+    f[hw + i] = (px[i * 4 + 1] / 255 - MEAN[1]) / STD[1];
+    f[2 * hw + i] = (px[i * 4] / 255 - MEAN[2]) / STD[2];
+  }
+  const out = await det.run({ [det.inputNames[0]]: new ort.Tensor("float32", f, [1, 3, h, w]) });
+  const prob = out[det.outputNames[0]].data;
+  const seen = new Uint8Array(hw);
+  const stack = new Int32Array(hw);
+  const boxes = [];
+  for (let s = 0; s < hw; s++) {
+    if (seen[s] || prob[s] <= thresh) continue;
+    let sp = 0;
+    stack[sp++] = s;
+    seen[s] = 1;
+    let x0 = w;
+    let y0 = h;
+    let x1 = 0;
+    let y1 = 0;
+    let sum = 0;
+    let n = 0;
+    while (sp) {
+      const p = stack[--sp];
+      const x = p % w;
+      const y = (p / w) | 0;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+      sum += prob[p];
+      n++;
+      if (x > 0 && !seen[p - 1] && prob[p - 1] > thresh) (seen[p - 1] = 1), (stack[sp++] = p - 1);
+      if (x < w - 1 && !seen[p + 1] && prob[p + 1] > thresh) (seen[p + 1] = 1), (stack[sp++] = p + 1);
+      if (y > 0 && !seen[p - w] && prob[p - w] > thresh) (seen[p - w] = 1), (stack[sp++] = p - w);
+      if (y < h - 1 && !seen[p + w] && prob[p + w] > thresh) (seen[p + w] = 1), (stack[sp++] = p + w);
+    }
+    const bw = x1 - x0 + 1;
+    const bh = y1 - y0 + 1;
+    if (n < 12 || Math.min(bw, bh) < 3 || sum / n < boxThresh) continue;
+    const dist = (bw * bh * unclip) / (2 * (bw + bh)); // DB 의 shrink 복원
+    boxes.push({ x0: Math.max(0, x0 - dist), y0: Math.max(0, y0 - dist), x1: Math.min(w, x1 + 1 + dist), y1: Math.min(h, y1 + 1 + dist), score: sum / n });
+  }
+  return boxes;
+}
+
 const PAIRS = {
+  det: { load: loadDet },
   "ja>ko": { load: loadJa, tr: translateJa },
   "zh>ko": { load: loadZh, tr: translateZh },
 };
@@ -233,6 +292,9 @@ const handlers = {
       loaded.add(pair);
     }
     return { loadMs: Math.round(performance.now() - t0) };
+  },
+  async detect(args) {
+    return detect(args);
   },
   async translate({ pair, texts }) {
     const res = [];

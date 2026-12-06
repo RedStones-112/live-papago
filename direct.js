@@ -29,11 +29,14 @@ const direct = (() => {
   }
 
   function call(ms, name, ...args) {
+    return callT(ms, [], name, ...args);
+  }
+  function callT(ms, transfer, name, ...args) {
     return new Promise((resolve, reject) => {
       const id = ++serial;
       const timer = setTimeout(() => reset(new Error("직접 번역 엔진이 응답하지 않아 다시 시작합니다")), ms);
       pending.set(id, { resolve, reject, timer });
-      worker.postMessage({ id, name, args });
+      worker.postMessage({ id, name, args }, transfer);
     });
   }
 
@@ -62,7 +65,8 @@ const direct = (() => {
 
   let chain = Promise.resolve();
 
-  async function run(texts, pair) {
+  // 작업 하나: 필요한 모델을 올린 뒤 실행. 끝나면 유휴 타이머를 다시 건다.
+  async function job(pair, fn) {
     await start();
     clearTimeout(idle);
     try {
@@ -70,14 +74,22 @@ const direct = (() => {
         await call(INIT_TIMEOUT, "init", { base: browser.runtime.getURL(""), pair }); // 첫 사용: 모델 올리기
         loaded.add(pair);
       }
-      return await call(RUN_TIMEOUT, "translate", { pair, texts });
+      return await fn();
     } finally {
       clearTimeout(idle);
       idle = setTimeout(() => reset(new Error("idle")), IDLE_MS);
     }
   }
 
+  const run = (texts, pair) => job(pair, () => call(RUN_TIMEOUT, "translate", { pair, texts }));
+
   return {
+    // 글자 영역 검출: RGBA 픽셀(w x h, 32의 배수)을 워커로 넘겨 상자 목록을 받는다
+    detect(rgba, w, h) {
+      const p = chain.then(() => job("det", () => callT(RUN_TIMEOUT, [rgba], "detect", { data: rgba, w, h })));
+      chain = p.catch(() => {});
+      return p;
+    },
     supports: (source, target) => PAIRS.has(`${source}>${target}`),
     translate(texts, source, target) {
       const pair = WORKER_PAIR[`${source}>${target}`];

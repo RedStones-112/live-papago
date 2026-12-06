@@ -71,6 +71,18 @@ def main():
         if not os.path.exists(path):
             print("다운로드", src, flush=True)
             open(path, "wb").write(get(HF + src))
+    # 글자 영역 검출기 PP-OCRv5 mobile det (Apache-2.0, 4.8MB): sha256 은 HF 가 알려주는 값으로 검증
+    det = os.path.join(ROOT, "models-direct", "det")
+    os.makedirs(det, exist_ok=True)
+    repo = "PaddlePaddle/PP-OCRv5_mobile_det_onnx"
+    meta = json.loads(get(f"https://huggingface.co/api/models/{repo}?blobs=true"))
+    want = {x["rfilename"]: (x.get("lfs") or {}).get("sha256") for x in meta["siblings"]}["inference.onnx"]
+    path = os.path.join(det, "inference.onnx")
+    if not (os.path.exists(path) and hashlib.sha256(open(path, "rb").read()).hexdigest() == want):
+        data = get(f"https://huggingface.co/{repo}/resolve/main/inference.onnx")
+        if hashlib.sha256(data).hexdigest() != want:
+            raise SystemExit("해시 불일치: PP-OCRv5 det")
+        open(path, "wb").write(data)
     print("완료")
 
 
