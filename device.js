@@ -92,7 +92,8 @@ const device = (() => {
       model,
       shortlist,
       vocabs,
-      config: { "gemm-precision": entry.precision || "int8shiftAlphaAll" },
+      // beam-size 4: 일본어/중국어(영어 경유) 번역에서 의미 오류가 눈에 띄게 줄어듦 (약 35% 느려짐)
+      config: { "gemm-precision": entry.precision || "int8shiftAlphaAll", "beam-size": "4" },
     });
     loaded.push(key);
   }

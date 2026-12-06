@@ -210,6 +210,62 @@ function sameScreen(a, b) {
   return true;
 }
 
+// ---------- OCR 보조: 검출 못한 테두리 글자 재인식(2차 패스) / 가장자리 잡음 정리 ----------
+const CJK = /[぀-ヿ一-鿿]/;
+const cjkCount = (t) => (t.match(/[぀-ヿ一-鿿]/g) || []).length;
+
+// 1차 OCR이 "글자 줄이 있는 것 같은데 못 읽은" 낮은 신뢰도 줄만 골라, 주변까지 크게 잘라 한 줄 모드(PSM 7)로 다시 읽는다.
+// (그림 위 테두리 글자는 줄 위치만 잡히고 인식이 안 되는 경우가 많음)
+async function secondPass(worker, canvas, weak, strong, max) {
+  const out = [];
+  const inter = (a, b) => Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)) * Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
+  const cands = weak
+    .filter((l) => {
+      const h = l.bbox.y1 - l.bbox.y0;
+      const w = l.bbox.x1 - l.bbox.x0;
+      return CJK.test(l.text) && h >= 14 && h <= 90 && w / h >= 1.2 && w / h <= 25;
+    })
+    .sort((a, b) => b.confidence - a.confidence)
+    .slice(0, max);
+  if (!cands.length) return out;
+  await worker.setParameters({ tessedit_pageseg_mode: "7" });
+  try {
+    for (const l of cands) {
+      const h = l.bbox.y1 - l.bbox.y0;
+      const px = Math.round(4 * h);
+      const py = Math.round(0.3 * h);
+      const x0 = Math.max(0, l.bbox.x0 - px);
+      const y0 = Math.max(0, l.bbox.y0 - py);
+      const x1 = Math.min(canvas.width, l.bbox.x1 + px);
+      const y1 = Math.min(canvas.height, l.bbox.y1 + py);
+      const box = { x0, y0, x1, y1 };
+      // 이미 읽은 줄과 많이 겹치면 건너뜀
+      if (strong.some((s) => inter(s.bbox, box) > 0.3 * Math.min((s.bbox.x1 - s.bbox.x0) * (s.bbox.y1 - s.bbox.y0), (x1 - x0) * (y1 - y0)))) continue;
+      const k = Math.min(4, Math.max(3, 120 / (y1 - y0)));
+      const cc = document.createElement("canvas");
+      cc.width = Math.round((x1 - x0) * k);
+      cc.height = Math.round((y1 - y0) * k);
+      cc.getContext("2d").drawImage(canvas, x0, y0, x1 - x0, y1 - y0, 0, 0, cc.width, cc.height);
+      const r = await worker.recognize(cc, {}, { text: true });
+      let t = (r.data.text || "").replace(/\s+/g, "");
+      // 글자 뒤에 붙은 짧은 영문/숫자/괄호 꼬리는 테두리 잡음 (예: 地下貯水施設4) )
+      t = t.replace(/(?<=[぀-ヿ一-鿿])[A-Za-z0-9)\]|/\<>]{1,3}$/, "");
+      if (r.data.confidence >= 50 && cjkCount(t) >= 3) out.push({ text: t, confidence: r.data.confidence, bbox: box });
+    }
+  } finally {
+    await worker.setParameters({ tessedit_pageseg_mode: "12" });
+  }
+  return out;
+}
+
+// 문장 가장자리의 깨진 기호(<, |, ~, / 등)를 제거. 여는/닫는 따옴표·괄호와 문장부호(？！…。、)는 유지.
+function trimNoise(t) {
+  return t
+    .replace(/^[^\p{L}\p{N}「『（(“"‘']+/u, "")
+    .replace(/[^\p{L}\p{N}」』）)”"’'？！?!。…、.～~ー]+$/u, "")
+    .trim();
+}
+
 async function translateScreen(m) {
   const bmp = await createImageBitmap(await (await fetch(m.dataUrl)).blob());
   const vert = !!m.vertical && !!OCR_LANG_VERT[m.source];
@@ -282,14 +338,20 @@ async function translateScreen(m) {
   } else {
     // 드문 글자 모드: 줄이 낱개로 나오므로 가까운 줄끼리 직접 묶는다
     const rows = [];
+    const weak = [];
     for (const b of data.blocks || [])
       for (const p of b.paragraphs || [])
         for (const l of p.lines || []) {
           const t = l.text.replace(/\s+/g, "");
-          if (l.confidence < 60 || t.length < 2 || !/\p{L}/u.test(t)) continue;
+          if (l.confidence < 60 || t.length < 2 || !/\p{L}/u.test(t)) {
+            if (l.confidence >= 0) weak.push(l);
+            continue;
+          }
           if (t.length < minLatin && !SCRIPT.test(t)) continue;
           rows.push(l);
         }
+    // 일본어/중국어 가로쓰기: 못 읽은 테두리 글자 줄을 확대해서 다시 읽는다 (회차당 최대 6곳, 약 +0.4초)
+    if (m.source !== "en") rows.push(...(await secondPass(worker, c, weak, rows, m.live ? 4 : 6)));
     const root = rows.map((_, i) => i);
     const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
     for (let i = 0; i < rows.length; i++)
@@ -317,6 +379,7 @@ async function translateScreen(m) {
   for (const lines of groups) {
     let text = lines.map((l) => l.text.trim()).join(cjk ? "" : " ");
     // Tesseract는 일본어/중국어 글자 사이에 공백을 넣음 → 한자/가나 사이 공백 제거
+    text = trimNoise(text);
     if (cjk) text = text.replace(/(?<=[　-ヿ一-鿿가-힣＀-￯])\s+(?=[　-ヿ一-鿿가-힣＀-￯])/g, "");
     if (text.replace(/[^\p{L}\p{N}]/gu, "").length < 2) continue;
     if (m.target === "ko" && /[가-힣]/.test(text) && !/[A-Za-z぀-ヿ一-鿿]/.test(text)) continue;
