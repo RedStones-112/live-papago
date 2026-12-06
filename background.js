@@ -171,11 +171,37 @@ async function translate(texts, source, target) {
 // 가로쓰기 / 세로쓰기(만화 말풍선 등) OCR 언어. 영어는 세로쓰기 데이터가 없어 가로로 처리
 const OCR_LANG = { en: "eng", ja: "jpn+eng", "zh-CN": "chi_sim+eng" };
 const OCR_LANG_VERT = { ja: "jpn_vert", "zh-CN": "chi_sim_vert" };
-let ocr = null; // {lang, worker}
+let ocr = null; // {lang, worker, extra: Promise<worker>|null, timer}
+
+// 두 번째 OCR 워커 (덩어리를 나눠 동시에 읽는 용도). 처음 필요할 때 만들고 45초 쓰지 않으면 내려 메모리를 돌려준다
+function ocrExtra(lang) {
+  if (!ocr || ocr.lang !== lang) return null;
+  const cur = ocr;
+  clearTimeout(cur.timer);
+  cur.timer = setTimeout(() => {
+    const e = cur.extra;
+    cur.extra = null;
+    e?.then((w) => w.terminate()).catch(() => {});
+  }, 45000);
+  if (!cur.extra) cur.extra = makeOcr(lang).catch((e) => ((cur.extra = null), null));
+  return cur.extra;
+}
 
 async function ocrWorker(lang) {
   if (ocr && ocr.lang === lang) return ocr.worker;
-  if (ocr) await ocr.worker.terminate();
+  if (ocr) {
+    clearTimeout(ocr.timer);
+    const old = ocr;
+    ocr = null;
+    await old.worker.terminate();
+    old.extra?.then((w) => w && w.terminate()).catch(() => {});
+  }
+  const worker = await makeOcr(lang);
+  ocr = { lang, worker, extra: null, timer: 0 };
+  return worker;
+}
+
+async function makeOcr(lang) {
   const base = browser.runtime.getURL("lib/");
   const worker = await Tesseract.createWorker(lang, 1, {
     workerPath: base + "worker.min.js",
@@ -187,7 +213,6 @@ async function ocrWorker(lang) {
   });
   // 이미지/만화는 기본 모드가 그림 속 글자를 거의 못 찾음 -> 흩어진 글자를 찾는 "드문 글자(OSD 포함)" 모드
   await worker.setParameters({ tessedit_pageseg_mode: "12" });
-  ocr = { lang, worker };
   return worker;
 }
 
@@ -539,13 +564,13 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
   if (vert) {
     // 세로쓰기: 덩어리(말풍선) 하나를 통째로 잘라 읽는다 (열 순서는 오른쪽 -> 왼쪽)
     // 같은 덩어리를 여백을 달리해 두 번 읽고 더 잘 읽힌 쪽을 쓴다 (여백이 좁으면 가장자리 열이 끊기고, 넓으면 이웃 글이 섞이는 경우가 있음)
-    const ocrRect = async (r) => {
+    const ocrRect = async (r, wk = worker) => {
       const k = Math.min(r.x1 - r.x0, r.y1 - r.y0) < 400 ? 2 : 1; // 좁은 덩어리는 2배로 키워서 읽는다
       const cc = document.createElement("canvas");
       cc.width = Math.max(1, Math.round((r.x1 - r.x0) * k));
       cc.height = Math.max(1, Math.round((r.y1 - r.y0) * k));
       cc.getContext("2d").drawImage(c, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, 0, 0, cc.width, cc.height);
-      const { data } = await worker.recognize(cc, {}, { blocks: true, text: false });
+      const { data } = await wk.recognize(cc, {}, { blocks: true, text: false });
       const out = [];
       for (const bl of data.blocks || [])
         for (const p of bl.paragraphs || [])
@@ -578,24 +603,35 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
       }
       return out.sort(colOrder);
     };
-    for (const b of groups) {
-      const lines = await cachedBlock(c, b, async () => {
-        // Tesseract 는 잘라내는 여백에 민감하다 (좁은 여백이 대체로 가장 좋지만 가장자리 열이 빠지는 경우가 있음).
-        // 좁은 여백으로 먼저 읽고, 신뢰도가 낮은 줄이 있거나 못 읽었으면 여백을 넓혀 다시 읽어 합친다.
-        // 좁은 여백은 윗/아랫글자가 끊기는 일이 있고 넓은 여백은 가장자리 열이 빠지는 일이 있어, 두 가지로 읽고 열마다 더 잘 읽힌 쪽을 고른다
-        const first = await ocrRect(rectOf(b, 4));
-        // 세로로 긴 상자(열)마다 그 높이의 70% 이상을 덮는 줄이 있고 신뢰도가 충분하면 끊기거나 빠진 열이 없다고 보고 한 번만 읽는다
-        const colsOk = b.boxes.filter((q) => q.y1 - q.y0 >= 1.5 * (q.x1 - q.x0)).every((q) =>
-          first.some((l) => Math.min(l.bbox.x1, q.x1) - Math.max(l.bbox.x0, q.x0) > 0.3 * (q.x1 - q.x0) && l.bbox.y1 - l.bbox.y0 >= 0.7 * (q.y1 - q.y0)));
-        if (first.length && colsOk && first.every((l) => l.confidence >= 80)) return first;
-        const more = await ocrRect(rectOf(b, 28));
-        return mergeColumns([...first, ...more]);
-      });
-      if (lines.length) {
-        res.push({ box: b, lines });
-        onBlock?.(lines); // 읽는 즉시 번역을 시작해 다음 덩어리 OCR 과 겹친다
+    // 덩어리가 3개 이상이면 OCR 워커 2개가 번갈아 가져가 동시에 읽는다 (폰은 코어가 8개라 여유가 있음)
+    const lang = ocr && ocr.lang;
+    const extra = groups.length >= 3 && lang ? ocrExtra(lang) : null;
+    const done = new Array(groups.length).fill(null);
+    let next = 0;
+    const runner = async (wk) => {
+      while (next < groups.length) {
+        const i = next++;
+        const b = groups[i];
+        const lines = await cachedBlock(c, b, async () => {
+          // 좁은 여백은 윗/아랫글자가 끊기는 일이 있고 넓은 여백은 가장자리 열이 빠지는 일이 있어, 필요할 때만 두 가지로 읽고 열마다 더 잘 읽힌 쪽을 고른다
+          const first = await ocrRect(rectOf(b, 4), wk);
+          // 세로로 긴 상자(열)마다 그 높이의 70% 이상을 덮는 줄이 있고 신뢰도가 충분하면 끊기거나 빠진 열이 없다고 보고 한 번만 읽는다
+          const colsOk = b.boxes.filter((q) => q.y1 - q.y0 >= 1.5 * (q.x1 - q.x0)).every((q) =>
+            first.some((l) => Math.min(l.bbox.x1, q.x1) - Math.max(l.bbox.x0, q.x0) > 0.3 * (q.x1 - q.x0) && l.bbox.y1 - l.bbox.y0 >= 0.7 * (q.y1 - q.y0)));
+          if (first.length && colsOk && first.every((l) => l.confidence >= 80)) return first;
+          const more = await ocrRect(rectOf(b, 28), wk);
+          return mergeColumns([...first, ...more]);
+        });
+        if (lines.length) {
+          done[i] = { box: b, lines };
+          onBlock?.(lines); // 읽는 즉시 번역을 시작해 다음 덩어리 OCR 과 겹친다
+        }
       }
-    }
+    };
+    const runners = [runner(worker)];
+    if (extra) runners.push(extra.then((w) => (w ? runner(w) : null)));
+    await Promise.all(runners);
+    res.push(...done.filter(Boolean));
     return res;
   }
   // 가로쓰기: 검출된 줄 하나하나를 한 줄 모드(PSM 7)로 읽는다 (테두리 있는 글자도 잘 읽힘). 같은 덩어리의 줄은 한 문단으로 묶인다.
