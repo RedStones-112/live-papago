@@ -635,46 +635,59 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
     return res;
   }
   // 가로쓰기: 검출된 줄 하나하나를 한 줄 모드(PSM 7)로 읽는다 (테두리 있는 글자도 잘 읽힘). 같은 덩어리의 줄은 한 문단으로 묶인다.
-  await worker.setParameters({ tessedit_pageseg_mode: "7" });
+  const lang = ocr && ocr.lang;
+  const extra = groups.length >= 3 && lang ? ocrExtra(lang) : null;
+  const wks = [worker];
+  const ex = extra ? await extra : null;
+  if (ex) wks.push(ex);
+  for (const w of wks) await w.setParameters({ tessedit_pageseg_mode: "7" });
   try {
     let left = 40; // 한 회차에 읽을 줄 수 상한
-    for (const b of groups) {
-      const lines = await cachedBlock(c, b, async () => {
-        const out = [];
-        for (const bx of b.boxes) {
-          const bh = bx.y1 - bx.y0;
-          if (left <= 0 || bh < 12) continue;
-          left--;
-          for (const pad of [10, 30]) {
-            // 여백을 넓혀 한 번 더 읽으면 잡히는 경우가 있음 (신뢰도가 낮을 때만)
-            const x0 = Math.max(0, bx.x0 - pad);
-            const y0 = Math.max(0, bx.y0 - pad);
-            const x1 = Math.min(c.width, bx.x1 + pad);
-            const y1 = Math.min(c.height, bx.y1 + pad);
-            const k = Math.min(4, Math.max(1, 90 / bh));
-            const cc = document.createElement("canvas");
-            cc.width = Math.max(1, Math.round((x1 - x0) * k));
-            cc.height = Math.max(1, Math.round((y1 - y0) * k));
-            cc.getContext("2d").drawImage(c, x0, y0, x1 - x0, y1 - y0, 0, 0, cc.width, cc.height);
-            const r2 = await worker.recognize(cc, {}, { text: true });
-            const tx = (r2.data.text || "").replace(/\s+/g, "");
-            const l = { text: r2.data.text.trim(), confidence: r2.data.confidence, bbox: { x0: bx.x0, y0: bx.y0, x1: bx.x1, y1: bx.y1 } };
-            if (keep(l, tx)) {
-              out.push(l);
-              break;
+    const done = new Array(groups.length).fill(null);
+    let next = 0;
+    const runner = async (wk) => {
+      while (next < groups.length) {
+        const i = next++;
+        const b = groups[i];
+        const lines = await cachedBlock(c, b, async () => {
+          const out = [];
+          for (const bx of b.boxes) {
+            const bh = bx.y1 - bx.y0;
+            if (left <= 0 || bh < 12) continue;
+            left--;
+            for (const pad of [10, 30]) {
+              // 여백을 넓혀 한 번 더 읽으면 잡히는 경우가 있음 (신뢰도가 낮을 때만)
+              const x0 = Math.max(0, bx.x0 - pad);
+              const y0 = Math.max(0, bx.y0 - pad);
+              const x1 = Math.min(c.width, bx.x1 + pad);
+              const y1 = Math.min(c.height, bx.y1 + pad);
+              const k = Math.min(4, Math.max(1, 90 / bh));
+              const cc = document.createElement("canvas");
+              cc.width = Math.max(1, Math.round((x1 - x0) * k));
+              cc.height = Math.max(1, Math.round((y1 - y0) * k));
+              cc.getContext("2d").drawImage(c, x0, y0, x1 - x0, y1 - y0, 0, 0, cc.width, cc.height);
+              const r2 = await wk.recognize(cc, {}, { text: true });
+              const tx = (r2.data.text || "").replace(/\s+/g, "");
+              const l = { text: r2.data.text.trim(), confidence: r2.data.confidence, bbox: { x0: bx.x0, y0: bx.y0, x1: bx.x1, y1: bx.y1 } };
+              if (keep(l, tx)) {
+                out.push(l);
+                break;
+              }
             }
           }
+          out.sort((p, q) => p.bbox.y0 - q.bbox.y0 || p.bbox.x0 - q.bbox.x0);
+          return out;
+        });
+        if (lines.length) {
+          done[i] = { box: b, lines };
+          onBlock?.(lines);
         }
-        out.sort((p, q) => p.bbox.y0 - q.bbox.y0 || p.bbox.x0 - q.bbox.x0);
-        return out;
-      });
-      if (lines.length) {
-        res.push({ box: b, lines });
-        onBlock?.(lines);
       }
-    }
+    };
+    await Promise.all(wks.map(runner));
+    res.push(...done.filter(Boolean));
   } finally {
-    await worker.setParameters({ tessedit_pageseg_mode: "12" });
+    for (const w of wks) await w.setParameters({ tessedit_pageseg_mode: "12" });
   }
   return res;
 }

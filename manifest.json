@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Live Translate",
-  "version": "0.11.1",
+  "version": "0.11.2",
   "description": "웹 서핑 중 페이지/화면을 그 자리에서 번역 (폰 안에서 번역하는 온디바이스 엔진 + 내장 OCR, Firefox)",
   "browser_specific_settings": { "gecko": { "id": "live-papago@personal.local", "strict_min_version": "102.0" } },
   "permissions": ["storage", "<all_urls>", "https://api.cognitive.microsofttranslator.com/*", "https://api-free.deepl.com/*"],
