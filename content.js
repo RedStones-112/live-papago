@@ -145,10 +145,10 @@
   let btnLive = null;
   let btnLang = null; // 원문 언어 전환 (EN→JA→ZH)
   let btnVert = null; // ↔/↕ 글 방향(가로쓰기/세로쓰기) 전환: 화면 번역(OCR)에 적용
-  let liveOn = false; // ⏱ 3초마다 자동 화면 번역 (온디바이스 전용이라 횟수 제한 없음)
+  let liveOn = false; // ⏱ 1초 간격 자동 화면 번역 (화면이 바뀔 때만 번역) (온디바이스 전용이라 횟수 제한 없음)
   let liveTimer = null;
   let liveHasResult = false; // 이번 자동 모드에서 한 번이라도 결과를 받았는지 (변화 없음 건너뛰기 조건)
-  const LIVE_MS = 3000;
+  const LIVE_MS = 1000; // 한 회차가 끝난 뒤 이만큼 쉬고 다음 회차 (화면이 그대로면 번역은 건너뜀)
 
   const LANGS = [
     { code: "en", short: "EN", name: "영어" },
@@ -223,7 +223,7 @@
       ? "글 방향: 세로쓰기 (누르면 가로쓰기) — 일본어/중국어만 적용"
       : "글 방향: 가로쓰기 (누르면 세로쓰기)";
     btnLive.textContent = liveOn ? "⏹" : "⏱";
-    btnLive.title = liveOn ? "자동 화면 번역 끄기" : "3초마다 자동 화면 번역 (폰 안에서 번역할 때만 권장)";
+    btnLive.title = liveOn ? "자동 화면 번역 끄기" : "1초 간격 자동 화면 번역 (화면이 바뀔 때만 번역) (폰 안에서 번역할 때만 권장)";
   }
 
   // 오류 내용을 화면에 바로 보여줌 (설정 화면까지 안 가도 원인을 알 수 있게)
