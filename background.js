@@ -403,21 +403,25 @@ function cleanPara(lines, m, vert) {
     if (cjkCount(text) < 2 || (cjkCount(text) < 3 && conf < 88) || (letters.match(/[A-Za-z0-9]/g) || []).length > 0.25 * letters.length) return "";
   }
   if (m.target === "ko" && /[가-힣]/.test(text) && !/[A-Za-z぀-ヿ一-鿿]/.test(text)) return "";
+  // 한 줄짜리 3글자 이하는 대사가 아니라 효과음/무늬 조각일 때가 많아 번역하지 않는다 (시간 절약 + 엉뚱한 번역 방지)
+  if (m.source !== "en" && lines.length === 1 && cjkCount(text) <= 3) return "";
   return text;
 }
 
 // 덩어리 결과 재사용: 같은 자리에서 모양이 거의 같은 덩어리는 OCR(과 번역)을 다시 하지 않는다.
 // 글이 없던 덩어리(그림 무늬 등)도 기억해 두어 회차마다 헛수고하지 않는다.
 let blockCache = { key: "", items: [] };
+const SIG = 32;
 function blockSig(c, b) {
   const t = document.createElement("canvas");
-  t.width = 24;
-  t.height = 24;
+  t.width = SIG;
+  t.height = SIG;
   const g = t.getContext("2d", { willReadFrequently: true });
-  g.drawImage(c, b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0, 0, 0, 24, 24);
-  const d = g.getImageData(0, 0, 24, 24).data;
-  const px = new Uint8Array(576);
-  for (let i = 0; i < 576; i++) px[i] = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8;
+  g.imageSmoothingQuality = "high";
+  g.drawImage(c, b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0, 0, 0, SIG, SIG);
+  const d = g.getImageData(0, 0, SIG, SIG).data;
+  const px = new Uint8Array(SIG * SIG);
+  for (let i = 0; i < SIG * SIG; i++) px[i] = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8;
   return px;
 }
 function rectIou(a, b) {
@@ -429,8 +433,8 @@ async function cachedBlock(c, b, compute) {
   const hit = blockCache.items.find((it) => {
     if (rectIou(it.b, b) < 0.8) return false;
     let diff = 0;
-    for (let i = 0; i < 576; i++) diff += Math.abs(it.sg[i] - sg[i]);
-    return diff / 576 < 10;
+    for (let i = 0; i < SIG * SIG; i++) diff += Math.abs(it.sg[i] - sg[i]);
+    return diff / (SIG * SIG) < 3; // 같은 화면이면 거의 0. 다른 글이 같은 자리에 있을 때 재사용하지 않도록 엄격하게
   });
   if (hit) {
     hit.t = Date.now();
@@ -713,6 +717,7 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
 }
 
 let lastTiming = null;
+let prevFrame = null; // 자동 모드 직전 프레임 (화면이 멈췄는지 판단)
 
 // 화면 번역은 한 번에 하나만 (OCR 워커 설정/블록 캐시를 같이 쓰므로 겹치면 결과가 깨짐). 자동(⏱) 회차가 진행 중일 때 새 요청(수동 📷 등)이 오면
 // 자동 회차는 다음 확인 지점에서 중단하고 새 요청을 바로 처리한다.
@@ -720,6 +725,9 @@ let screenSeq = 0;
 let screenChain = Promise.resolve();
 function translateScreen(m) {
   m._seq = ++screenSeq;
+  // 지나간 화면의 번역 중 아직 시작 안 한 것은 버린다 (스크롤할 때 낡은 번역이 줄 서서 새 번역을 늦추지 않게)
+  direct.cancelPending();
+  inflight.clear();
   const p = screenChain.then(() => translateScreenImpl(m));
   screenChain = p.catch(() => {});
   return p;
@@ -738,9 +746,17 @@ async function translateScreenImpl(m) {
   let vert = !!m.vertical && !!OCR_LANG_VERT[m.source]; // 사용자가 고른 방향 (검출기가 있으면 자동 판단이 우선)
   const tkey = `${m.source}>${m.target}|${vert ? "v" : "h"}|${bmp.width}x${bmp.height}`;
   const tpx = m.live ? thumb(bmp) : null;
+  // 자동 모드: 직전 프레임과도 같을 때(= 화면이 멈췄을 때)만 번역한다. 스크롤 중에는 번역을 미루고 낡은 번역을 지운다.
+  const stable = !m.stableCheck || (prevFrame && prevFrame.key === tkey && sameScreen(prevFrame.px, tpx));
+  if (m.live) prevFrame = { key: tkey, px: tpx };
   if (m.live && m.skipIfSame && lastThumb && lastThumb.key === tkey && sameScreen(lastThumb.px, tpx)) {
     bmp.close();
     return null; // 변화 없음
+  }
+  if (m.live && !stable) {
+    bmp.close();
+    if (lastThumb) lastThumb = { ...lastThumb, key: "" }; // 낡은 번역은 더 이상 이 화면과 같지 않음
+    return "settling";
   }
   lastThumb = null;
   // 해상도를 낮추면 작은 글자/테두리 글자를 놓치므로 자동 모드도 같은 해상도 (대신 변화 없는 화면은 건너뜀)
@@ -968,6 +984,6 @@ browser.runtime.onMessage.addListener((m, sender) => {
   if (m.type === "shot")
     return shot(sender, m.live).then((dataUrl) => ({ ok: true, dataUrl }), fail);
   if (m.type === "screen")
-    return translateScreen(m).then((boxes) => ({ ok: true, unchanged: boxes === null, boxes: boxes || [], timing: lastTiming }), fail);
+    return translateScreen(m).then((boxes) => ({ ok: true, unchanged: boxes === null, settling: boxes === "settling", boxes: Array.isArray(boxes) ? boxes : [], timing: lastTiming }), fail);
   if (m.type === "usage") return usage().then((r) => ({ ok: true, ...r }), fail);
 });

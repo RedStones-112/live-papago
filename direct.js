@@ -1,11 +1,11 @@
 // 직접 번역 엔진(영어를 거치지 않음): 일본어/중국어 -> 한국어.
-// 실제 일은 모듈 워커(direct-worker.mjs)가 한다. 워커는 2개까지: 1번은 글자 검출 + 번역, 2번은 번역만 (문장을 나눠 동시에 번역).
+// 실제 일은 모듈 워커(direct-worker.mjs)가 한다. 워커는 3개까지: 1번은 글자 검출 + 번역, 2·3번은 번역만 (문장을 나눠 동시에 번역).
 // 첫 사용 때만 모델을 올리고, 한동안 안 쓰면 워커를 끝내 메모리를 돌려준다.
 // 클래식 스크립트로 background.js 보다 먼저 로드된다 (direct 객체를 전역으로 노출).
 const direct = (() => {
   const PAIRS = new Set(["ja>ko", "zh-CN>ko"]); // 확장 설정의 언어 코드 기준
   const WORKER_PAIR = { "ja>ko": "ja>ko", "zh-CN>ko": "zh>ko" };
-  const IDLE_MS = [180000, 60000]; // 1번 3분, 2번 1분 안 쓰면 종료 (메모리 회수)
+  const IDLE_MS = [180000, 60000, 60000]; // 1번 3분, 2·3번 1분 안 쓰면 종료 (메모리 회수)
   const INIT_TIMEOUT = 300000;
   const RUN_TIMEOUT = 120000;
   const cfg = { secondMinLoad: 40 }; // 1번 워커에 이만큼(글자 수) 이상 밀려 있을 때만 2번 워커를 띄운다
@@ -89,16 +89,18 @@ const direct = (() => {
     return s;
   }
 
-  const slots = [makeSlot(0), makeSlot(1)];
+  const slots = [makeSlot(0), makeSlot(1), makeSlot(2)];
+  let epoch = 0; // 올리면 아직 시작 안 한 번역 문장은 버려진다 (지나간 화면의 낡은 번역 취소)
 
-  // 문장 하나(또는 짧은 글)를 번역할 워커 고르기: 일이 덜 밀린 쪽. 2번은 이미 올라가 있을 때만 쓰고, 1번이 많이 밀리면 뒤에서 올려 둔다.
+  // 문장 하나를 번역할 워커 고르기: 모델이 올라간 워커 중 일이 가장 덜 밀린 쪽. 전부 많이 밀려 있으면 아직 안 올라간 워커 하나를 뒤에서 올려 둔다.
   function pick(pair, chars) {
-    const [a, b] = slots;
-    if (b.loaded.has(pair) && b.load < a.load) return b;
-    if (!b.loaded.has(pair) && !b.inits.has(pair) && a.load >= cfg.secondMinLoad) {
-      b.job(pair, async () => {}).catch(() => {}); // 모델만 미리 올린다 (기다리지 않음)
+    const ready = slots.filter((x) => x.loaded.has(pair));
+    const best = ready.length ? ready.reduce((m, x) => (x.load < m.load ? x : m)) : slots[0];
+    if (best.load >= cfg.secondMinLoad) {
+      const next = slots.find((x) => !x.loaded.has(pair) && !x.inits.has(pair));
+      if (next) next.job(pair, async () => {}).catch(() => {}); // 모델만 미리 올린다 (기다리지 않음)
     }
-    return a;
+    return best;
   }
 
   // 글을 문장으로 나눈다 (워커와 같은 규칙)
@@ -109,9 +111,13 @@ const direct = (() => {
 
   async function runUnit(pair, sentence) {
     const slot = pick(pair, sentence.length);
+    const my = epoch;
     slot.load += sentence.length;
     try {
-      const r = await slot.enqueue(() => slot.job(pair, () => slot.call(RUN_TIMEOUT, "translate", { pair, texts: [sentence] })));
+      const r = await slot.enqueue(() => {
+        if (my !== epoch) throw new Error("cancelled"); // 줄에서 기다리는 동안 취소됨
+        return slot.job(pair, () => slot.call(RUN_TIMEOUT, "translate", { pair, texts: [sentence] }));
+      });
       return r[0];
     } finally {
       slot.load -= sentence.length;
@@ -119,6 +125,7 @@ const direct = (() => {
   }
 
   return {
+    cancelPending: () => void epoch++,
     _slots: slots, // 진단용
     _cfg: cfg,
     // 글자 영역 검출: RGBA 픽셀(w x h, 32의 배수)을 1번 워커로 넘겨 상자 목록을 받는다

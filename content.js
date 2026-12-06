@@ -317,6 +317,7 @@
   }
 
   // ---------- ⏱ 자동 화면 번역: 이전 번역이 끝난 뒤 3초 후 다시 캡처 -> 번역 ----------
+  let liveTicks = 0; // 자동 모드 회차 수 (첫 회차는 멈춤 확인 없이 바로 번역)
   let liveGen = 0; // 끄고 다시 켰을 때 이전 회차의 늦은 결과가 섞이지 않게 하는 세대 번호
 
   async function toggleLive() {
@@ -325,6 +326,7 @@
     liveOn = true;
     liveGen++;
     liveHasResult = false;
+    liveTicks = 0;
     screenMode = true; // 텍스트 번역 정지 (번역된 글자를 또 번역하지 않도록)
     pageOn = false;
     sync();
@@ -350,11 +352,17 @@
       }
       if (!liveOn || gen !== liveGen) return;
       if (!shot || !shot.ok) throw shot;
-      const res = await ask(screenMsg(shot.dataUrl, { live: true, skipIfSame: liveHasResult }));
+      const res = await ask(screenMsg(shot.dataUrl, { live: true, skipIfSame: liveHasResult, stableCheck: liveTicks++ > 0 }));
       if (!liveOn || gen !== liveGen) return;
       if (!res || !res.ok) throw res;
       liveHasResult = true;
-      if (res.unchanged) {
+      if (res.settling) {
+        // 화면이 아직 움직이는 중: 낡은 번역을 지우고 멈추면 번역
+        if (overlay) {
+          overlay.remove();
+          overlay = null;
+        }
+      } else if (res.unchanged) {
         // 화면이 그대로면 기존 번역을 유지
       } else if (res.boxes.length) drawOverlay(res.boxes);
       else if (overlay) {
