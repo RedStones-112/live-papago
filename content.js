@@ -384,17 +384,32 @@
       "position:absolute;left:0;top:0;width:0;height:0;z-index:2147483646;pointer-events:none;";
     const sx = window.scrollX;
     const sy = window.scrollY;
+    const vw = document.documentElement.clientWidth || innerWidth;
+    const MINFS = 12;
     for (const b of boxes) {
-      let fs = Math.max(9, Math.min(40, b.lh * 0.8));
-      const need = () => Math.ceil((b.text.length * fs) / Math.max(b.w, 1)) * fs * 1.2;
-      while (need() > b.h * 1.05 && fs > 9) fs -= 1;
+      // 글자 크기: 원문 글자 크기를 기준으로 하되 읽을 수 있는 최소 크기는 지킨다
+      let fs = Math.max(MINFS, Math.min(40, b.lh * 0.85));
+      const area = (f) => b.text.length * f * f * 1.35; // 한국어 글자 폭≈f, 줄 높이 1.2f + 여유
+      // 1) 박스 안에 들어가게 글자를 줄여 본다 (최소 크기까지)
+      while (area(fs) > b.w * b.h && fs > MINFS) fs -= 1;
+      // 2) 그래도 모자라면 박스를 넓힌다 (좁고 긴 세로 말풍선 등): 중심은 유지하고 화면 안으로 보정
+      let w = b.w;
+      if (area(fs) > b.w * b.h) w = Math.min(vw * 0.92, Math.max(b.w, Math.sqrt(area(fs) * 1.6)));
+      w = Math.max(w, fs * 2);
+      const left = Math.max(2, Math.min(vw - w - 2, b.x + b.w / 2 - w / 2));
+      // 글자색은 배경 밝기에 맞추고, 반대색 윤곽선으로 원문 위에서도 읽히게 한다 (배경은 투명)
+      const dark = b.fg === "#111";
+      const halo = dark ? "#fff" : "#000";
+      const sh = [[-1, -1], [1, -1], [-1, 1], [1, 1], [0, -2], [0, 2], [-2, 0], [2, 0]]
+        .map(([x, y]) => `${x}px ${y}px 0 ${halo}`)
+        .join(",");
       const d = document.createElement("div");
       d.textContent = b.text;
       d.style.cssText =
-        // all:initial 로 페이지 CSS(nowrap 등) 상속을 끊고, 상자 안에서 줄바꿈되게 함
-        `all:initial;display:block;position:absolute;left:${b.x + sx}px;top:${b.y + sy}px;width:${b.w}px;height:${b.h}px;` +
-        `background:${b.bg};color:${b.fg};font:600 ${fs}px/1.2 sans-serif;overflow:hidden;` +
-        "box-sizing:border-box;pointer-events:none;white-space:normal;word-break:break-all;text-align:left;";
+        // all:initial 로 페이지 CSS(nowrap 등) 상속을 끊고, 상자 안에서 줄바꿈되게 함. 높이는 자동(잘리지 않음)
+        `all:initial;display:block;position:absolute;left:${left + sx}px;top:${b.y + sy}px;width:${w}px;` +
+        `background:transparent;color:${b.fg};font:700 ${fs}px/1.2 sans-serif;text-shadow:${sh};` +
+        "box-sizing:border-box;pointer-events:none;white-space:normal;overflow-wrap:anywhere;word-break:keep-all;text-align:center;";
       overlay.appendChild(d);
     }
     document.documentElement.appendChild(overlay);
