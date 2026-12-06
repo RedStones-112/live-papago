@@ -113,10 +113,10 @@ async function local(texts, source, target) {
 
 // ---------- 온디바이스 (기본): 폰 안에서 번역, API/키/네트워크 불필요 (device.js) ----------
 async function onDevice(texts, source, target) {
-  // 일본어->한국어는 영어를 거치지 않는 직접 모델 (오역이 훨씬 적음). 실패하면 기존 영어 경유(Bergamot)로 되돌린다.
+  // 일본어/중국어->한국어는 영어를 거치지 않는 직접 모델 (오역이 훨씬 적음). 실패하면 기존 영어 경유(Bergamot)로 되돌린다.
   if (direct.supports(source, target)) {
     try {
-      return await direct.translate(texts);
+      return await direct.translate(texts, source, target);
     } catch (e) {
       console.warn("[Live Translate] 직접 번역 실패, 영어 경유로 대체:", e);
     }

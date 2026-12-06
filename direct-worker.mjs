@@ -2,11 +2,15 @@
 // 일본어 토크나이저는 형태소 단위로 먼저 쪼개야 하므로 kuromoji(ipadic)를 쓴다.
 // 메시지 규약은 번역 워커들과 같다: {id, name, args} -> {id, result | error}
 let ort = null;
-let enc = null;
+let LIB = "";
+let MODELS = "";
+const loaded = new Set();
+let enc = null; // 일본어(ja->ko) 모델
 let dec = null;
 let vocab = null; // 일본어 wordpiece: 토큰 -> id
 let tok = null; // kuromoji tokenizer
 let trg = null; // 한국어 디코딩용 tokenizer
+const zh = { enc: null, dec: null, score: null, vocab: null, inv: null }; // 중국어(zh->ko) Marian 모델
 const L = 12; // 디코더 층 수
 const CLS = 2;
 const SEP = 3;
@@ -117,36 +121,129 @@ function splitSentences(s) {
   return parts.map((p) => p.trim()).filter(Boolean);
 }
 
+async function loadOrt(base) {
+  if (ort) return;
+  LIB = base + "lib/direct/";
+  MODELS = base + "models-direct/";
+  ort = await import(LIB + "ort.wasm.min.mjs");
+  ort.env.wasm.wasmPaths = { mjs: LIB + "ort-wasm-simd-threaded.mjs", wasm: LIB + "ort-wasm-simd-threaded.wasm" };
+  ort.env.wasm.numThreads = 1; // SharedArrayBuffer 불필요
+  ort.env.wasm.proxy = false;
+}
+const OPT = { executionProviders: ["wasm"], graphOptimizationLevel: "all" };
+
+async function loadJa() {
+  const mdl = MODELS + "ja-ko/";
+  await import(LIB + "kuromoji.js"); // 전역 kuromoji
+  tok = await new Promise((res, rej) => self.kuromoji.builder({ dicPath: LIB + "dict/" }).build((e, t) => (e ? rej(e) : res(t))));
+  vocab = new Map((await text(mdl + "src_vocab.txt")).split("\n").map((w, i) => [w.replace(/\r$/, ""), i]));
+  const { Tokenizer } = await import(LIB + "tokenizers.min.mjs");
+  trg = new Tokenizer(JSON.parse(await text(mdl + "trg_tokenizer.json")), JSON.parse(await text(mdl + "trg_tokenizer_config.json")));
+  enc = await ort.InferenceSession.create(await buf(mdl + "encoder.onnx"), OPT);
+  dec = await ort.InferenceSession.create(await buf(mdl + "decoder.onnx"), OPT);
+}
+
+async function translateJa(t) {
+  const outs = [];
+  for (const s of splitSentences(t)) outs.push(trg.decode(await translateIds(encodeJa(s)), { skip_special_tokens: true }).trim());
+  return outs.join(" ");
+}
+
+// ---------- 중국어 -> 한국어: Marian(opus-mt-zh-ko) int8, SentencePiece BPE 토크나이저를 직접 구현 ----------
+const ZH_START = 65000; // decoder_start = pad
+const ZH_EOS = 0;
+const ZH_UNK = 1;
+
+async function loadZh() {
+  const mdl = MODELS + "zh-ko/";
+  zh.score = JSON.parse(await text(mdl + "src_scores.json"));
+  zh.vocab = JSON.parse(await text(mdl + "vocab.json"));
+  zh.inv = [];
+  for (const [p, id] of Object.entries(zh.vocab)) zh.inv[id] = p;
+  zh.enc = await ort.InferenceSession.create(await buf(mdl + "encoder.onnx"), OPT);
+  zh.dec = await ort.InferenceSession.create(await buf(mdl + "decoder.onnx"), OPT);
+}
+
+// SentencePiece BPE: 글자 단위에서 시작해 점수가 가장 높은 인접 쌍부터 합친다
+function encodeZh(str) {
+  const sy = Array.from("▁" + str.normalize("NFKC").replace(/\s+/g, " ").trim().replaceAll(" ", "▁"));
+  for (;;) {
+    let bi = -1;
+    let bs = -Infinity;
+    for (let i = 0; i < sy.length - 1; i++) {
+      const sc = zh.score[sy[i] + sy[i + 1]];
+      if (sc !== undefined && sc > bs) {
+        bs = sc;
+        bi = i;
+      }
+    }
+    if (bi < 0) break;
+    sy.splice(bi, 2, sy[bi] + sy[bi + 1]);
+  }
+  const ids = sy.map((p) => zh.vocab[p] ?? ZH_UNK);
+  ids.push(ZH_EOS);
+  return ids.length > MAX_SRC ? [...ids.slice(0, MAX_SRC - 1), ZH_EOS] : ids;
+}
+
+async function translateZhIds(ids) {
+  const am = i64(ids.map(() => 1), [1, ids.length]);
+  const h = (await zh.enc.run({ input_ids: i64(ids, [1, ids.length]), attention_mask: am })).last_hidden_state;
+  const out = [ZH_START];
+  let rep = 0;
+  for (let step = 0; step < 100; step++) {
+    // 캐시 없는 디코더: 매 스텝 지금까지의 출력을 통째로 넣는다 (문장이 짧아 충분히 빠름)
+    const lg = (await zh.dec.run({ input_ids: i64(out, [1, out.length]), encoder_hidden_states: h, encoder_attention_mask: am })).logits;
+    const V = lg.dims[2];
+    const d = lg.data;
+    let best = 0;
+    let bv = -Infinity;
+    for (let i = (out.length - 1) * V, j = 0; j < V; j++) {
+      if (j === ZH_START) continue; // pad 금지
+      const v = d[i + j];
+      if (v > bv) {
+        bv = v;
+        best = j;
+      }
+    }
+    if (best === ZH_EOS) break;
+    rep = best === out[out.length - 1] ? rep + 1 : 0;
+    if (rep >= 3) break; // 같은 토큰이 계속 반복되면 중단
+    out.push(best);
+  }
+  return out.slice(1).map((i) => zh.inv[i] || "").join("").replaceAll("▁", " ").replace(/<[^>]*>/g, "").trim();
+}
+
+async function translateZh(t) {
+  const outs = [];
+  for (const s of splitSentences(t)) outs.push(await translateZhIds(encodeZh(s)));
+  return outs.join(" ");
+}
+
+const PAIRS = {
+  "ja>ko": { load: loadJa, tr: translateJa },
+  "zh>ko": { load: loadZh, tr: translateZh },
+};
+
 const handlers = {
-  async init({ base }) {
-    const lib = base + "lib/direct/";
-    const mdl = base + "models-direct/ja-ko/";
+  async init({ base, pair }) {
     const t0 = performance.now();
-    ort = await import(lib + "ort.wasm.min.mjs");
-    ort.env.wasm.wasmPaths = { mjs: lib + "ort-wasm-simd-threaded.mjs", wasm: lib + "ort-wasm-simd-threaded.wasm" };
-    ort.env.wasm.numThreads = 1; // SharedArrayBuffer 불필요
-    ort.env.wasm.proxy = false;
-    await import(lib + "kuromoji.js"); // 전역 kuromoji
-    tok = await new Promise((res, rej) => self.kuromoji.builder({ dicPath: lib + "dict/" }).build((e, t) => (e ? rej(e) : res(t))));
-    vocab = new Map((await text(mdl + "src_vocab.txt")).split("\n").map((w, i) => [w.replace(/\r$/, ""), i]));
-    const { Tokenizer } = await import(lib + "tokenizers.min.mjs");
-    trg = new Tokenizer(JSON.parse(await text(mdl + "trg_tokenizer.json")), JSON.parse(await text(mdl + "trg_tokenizer_config.json")));
-    const opt = { executionProviders: ["wasm"], graphOptimizationLevel: "all" };
-    enc = await ort.InferenceSession.create(await buf(mdl + "encoder.onnx"), opt);
-    dec = await ort.InferenceSession.create(await buf(mdl + "decoder.onnx"), opt);
+    await loadOrt(base);
+    if (!loaded.has(pair)) {
+      await PAIRS[pair].load();
+      loaded.add(pair);
+    }
     return { loadMs: Math.round(performance.now() - t0) };
   },
-  async translate({ texts }) {
+  async translate({ pair, texts }) {
     const res = [];
-    for (const t of texts) {
-      const outs = [];
-      for (const s of splitSentences(t)) outs.push(trg.decode(await translateIds(encodeJa(s)), { skip_special_tokens: true }).trim());
-      res.push(outs.join(" "));
-    }
+    for (const t of texts) res.push(await PAIRS[pair].tr(t));
     return res;
   },
   async tokens({ text: s }) {
     return encodeJa(s);
+  },
+  async tokensZh({ text: s }) {
+    return encodeZh(s);
   },
 };
 

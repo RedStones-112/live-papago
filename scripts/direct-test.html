@@ -8,7 +8,7 @@ const call = (name, ...args) => new Promise((res, rej) => { pend[++n] = { res, r
 window.call = call;
 const base = new URL("../", location.href).href;
 try {
-  window.initInfo = await call("init", { base });
+  window.initInfo = await call("init", { base, pair: new URLSearchParams(location.search).get("pair") || "ja>ko" });
   o.textContent = "init " + JSON.stringify(window.initInfo);
 } catch (e) { o.textContent = "ERR " + e.message; window.initErr = e.message; }
 window.ready = true;
