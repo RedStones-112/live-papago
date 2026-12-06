@@ -229,7 +229,7 @@ async function loadDet() {
 }
 
 // 입력: RGBA(w x h, w/h 는 32 의 배수). 출력: 검출 해상도 좌표의 상자 [{x0,y0,x1,y1,score}]
-async function detect({ data, w, h, thresh = 0.3, boxThresh = 0.5, unclip = 1.5 }) {
+async function detect({ data, w, h, thresh = 0.2, boxThresh = 0.35, unclip = 1.5 }) {
   const px = new Uint8ClampedArray(data);
   const hw = w * h;
   const f = new Float32Array(3 * hw);

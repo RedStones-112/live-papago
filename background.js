@@ -371,6 +371,12 @@ function cleanPara(lines, m, vert) {
   // 일본어/중국어 글 가장자리에 붙은 짧은 영문 잡음(JNN, tr 등) 제거
   if (cjk && m.source !== "en") text = text.replace(/^[A-Za-z0-9]{1,4}(?=[぀-ヿ一-鿿])/, "").replace(/(?<=[぀-ヿ一-鿿…？！])[A-Za-z0-9]{1,4}$/, "");
   if (text.replace(/[^\p{L}\p{N}]/gu, "").length < 2) return "";
+  if (m.source !== "en") {
+    // 일본어/중국어 문단인데 글자(가나/한자)가 적고(3개 미만이며 신뢰도도 낮거나)  영문 알파벳이 많이 섞여 있으면 그림 속 잡음
+    const letters = text.replace(/[^\p{L}\p{N}]/gu, "");
+    const conf = lines.reduce((a, l) => a + l.confidence, 0) / lines.length;
+    if (cjkCount(text) < 2 || (cjkCount(text) < 3 && conf < 88) || (letters.match(/[A-Za-z0-9]/g) || []).length > 0.25 * letters.length) return "";
+  }
   if (m.target === "ko" && /[가-힣]/.test(text) && !/[A-Za-z぀-ヿ一-鿿]/.test(text)) return "";
   return text;
 }
@@ -420,7 +426,7 @@ async function cachedBlock(c, b, compute) {
 const SCRIPT_RE = /[぀-ヿ一-鿿가-힣]/;
 // 글자 상자 검출 (캡처 해상도 좌표). 폰에서 모델이 안 돌면 예외
 async function detectBoxes(c) {
-  const r = Math.min(1, 1280 / Math.max(c.width, c.height));
+  const r = Math.min(1, 1920 / Math.max(c.width, c.height)); // 폰 화면은 세로로 길어서 1280 으로 줄이면 작은 글자(うーん 등)를 놓침
   const w = Math.max(32, Math.round((c.width * r) / 32) * 32);
   const h = Math.max(32, Math.round((c.height * r) / 32) * 32);
   const t = document.createElement("canvas");
@@ -463,17 +469,23 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
       const b = boxes[j];
       const ta = th(a);
       const tb = th(b);
+      const tall0 = (q) => q.y1 - q.y0 >= 1.5 * (q.x1 - q.x0);
+      if (vert && (!tall0(a) || !tall0(b))) continue; // 세로쓰기: 열(세로로 긴 상자)끼리만 묶는다. 짧은 상자는 효과음/무늬일 가능성이 큼
       const gx = Math.max(a.x0, b.x0) - Math.min(a.x1, b.x1); // 음수면 가로로 겹침
       const gy = Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1);
       // 검출기가 인접한 열을 겹치는 상자로 잡는 일이 많아서, 많이 겹치면 크기와 무관하게 같은 덩어리
       const inter = Math.max(0, -gx) * Math.max(0, -gy);
-      if (inter > 0.15 * Math.min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0))) {
+      if (inter > 0.15 * Math.min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0)) && Math.min(ta, tb) >= 0.45 * Math.max(ta, tb)) {
         root[find(i)] = find(j);
         continue;
       }
       if (Math.min(ta, tb) < 0.5 * Math.max(ta, tb)) continue; // 글자 크기가 많이 다르면 다른 덩어리 (효과음 등)
       const g = 0.8 * Math.max(ta, tb);
-      if (gx <= g && gy <= g) root[find(i)] = find(j);
+      const tall = (q) => q.y1 - q.y0 >= 1.5 * (q.x1 - q.x0);
+      // 세로쓰기 열끼리는 열 사이 간격이 좁을 때만 묶는다 (옆의 효과음 글자가 말풍선에 섞이는 것 방지)
+      if (tall(a) && tall(b)) {
+        if (gx <= 0.3 * Math.min(ta, tb) && gy <= g) root[find(i)] = find(j);
+      } else if (gx <= g && gy <= g) root[find(i)] = find(j);
     }
   const byRoot = new Map();
   boxes.forEach((b, i) => {
@@ -484,7 +496,7 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
   let groups = [...byRoot.values()]
     .map((bs) => {
       const med = bs.map(th).sort((p, q) => p - q)[bs.length >> 1];
-      const pad = Math.max(8, Math.round(0.4 * med));
+      const pad = Math.max(24, Math.round(0.8 * med));
       return {
         med,
         boxes: bs,
@@ -503,7 +515,9 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
         const a = groups[i];
         const b = groups[j];
         const ia = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)) * Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
-        if (ia > 0.25 * Math.min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0))) {
+        const ux = Math.max(a.x1, b.x1) - Math.min(a.x0, b.x0);
+        const uy = Math.max(a.y1, b.y1) - Math.min(a.y0, b.y0);
+        if (ia > 0.25 * Math.min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0)) && ux * uy < 0.12 * c.width * c.height) {
           groups[i] = { med: Math.min(a.med, b.med), boxes: [...a.boxes, ...b.boxes], x0: Math.min(a.x0, b.x0), y0: Math.min(a.y0, b.y0), x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1) };
           groups.splice(j, 1);
           again = true;
@@ -517,27 +531,59 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
     if (l.confidence < 60 || tx.length < 2 || !/\p{L}/u.test(tx)) return false;
     if (tx.length < minLatin && !SCRIPT_RE.test(tx)) return false;
     if (m.source !== "en" && cjkCount(tx) < 1) return false; // 일본어/중국어 화면의 영문 조각은 그림 속 잡음
+    if (m.source !== "en" && (tx.match(/[A-Za-z0-9]/g) || []).length > 0.3 * tx.length) return false; // 글자 대신 영문 알파벳이 많이 섞인 줄도 잡음
     return true;
   };
   if (vert) {
     // 세로쓰기: 덩어리(말풍선) 하나를 통째로 잘라 읽는다 (열 순서는 오른쪽 -> 왼쪽)
+    // 같은 덩어리를 여백을 달리해 두 번 읽고 더 잘 읽힌 쪽을 쓴다 (여백이 좁으면 가장자리 열이 끊기고, 넓으면 이웃 글이 섞이는 경우가 있음)
+    const ocrRect = async (r) => {
+      const k = Math.min(r.x1 - r.x0, r.y1 - r.y0) < 400 ? 2 : 1; // 좁은 덩어리는 2배로 키워서 읽는다
+      const cc = document.createElement("canvas");
+      cc.width = Math.max(1, Math.round((r.x1 - r.x0) * k));
+      cc.height = Math.max(1, Math.round((r.y1 - r.y0) * k));
+      cc.getContext("2d").drawImage(c, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, 0, 0, cc.width, cc.height);
+      const { data } = await worker.recognize(cc, {}, { blocks: true, text: false });
+      const out = [];
+      for (const bl of data.blocks || [])
+        for (const p of bl.paragraphs || [])
+          for (const l of p.lines || []) {
+            if (!keep(l, l.text.replace(/\s+/g, ""))) continue;
+            out.push({ text: l.text, confidence: l.confidence, bbox: { x0: r.x0 + l.bbox.x0 / k, y0: r.y0 + l.bbox.y0 / k, x1: r.x0 + l.bbox.x1 / k, y1: r.y0 + l.bbox.y1 / k } });
+          }
+      return out;
+    };
+    const rectOf = (b, pad) => ({
+      x0: Math.max(0, Math.floor(Math.min(...b.boxes.map((q) => q.x0)) - pad)),
+      y0: Math.max(0, Math.floor(Math.min(...b.boxes.map((q) => q.y0)) - pad)),
+      x1: Math.min(c.width, Math.ceil(Math.max(...b.boxes.map((q) => q.x1)) + pad)),
+      y1: Math.min(c.height, Math.ceil(Math.max(...b.boxes.map((q) => q.y1)) + pad)),
+    });
+    // 읽기 순서: 오른쪽 열부터, 같은 열(가로 위치가 거의 같음)이면 위에서 아래로
+    const colOrder = (p, q) =>
+      Math.abs(p.bbox.x0 + p.bbox.x1 - q.bbox.x0 - q.bbox.x1) < 0.5 * Math.min(p.bbox.x1 - p.bbox.x0, q.bbox.x1 - q.bbox.x0) ? p.bbox.y0 - q.bbox.y0 : q.bbox.x0 - p.bbox.x0;
+    // 열(세로 줄)마다 가장 잘 읽힌 줄을 고른다: 여러 후보 중 같은 열에 겹치는 줄은 (글자 수 x 신뢰도) 가 높은 쪽만 남긴다
+    const lineScore = (l) => cjkCount(l.text) * l.confidence;
+    const mergeColumns = (cands) => {
+      const out = [];
+      for (const l of [...cands].sort((p, q) => lineScore(q) - lineScore(p))) {
+        const same = out.some((o) => {
+          const xo = Math.min(o.bbox.x1, l.bbox.x1) - Math.max(o.bbox.x0, l.bbox.x0);
+          const yo = Math.min(o.bbox.y1, l.bbox.y1) - Math.max(o.bbox.y0, l.bbox.y0);
+          return xo > 0.5 * Math.min(o.bbox.x1 - o.bbox.x0, l.bbox.x1 - l.bbox.x0) && yo > 0;
+        });
+        if (!same) out.push(l);
+      }
+      return out.sort(colOrder);
+    };
     for (const b of groups) {
       const lines = await cachedBlock(c, b, async () => {
-        const k = Math.min(b.x1 - b.x0, b.y1 - b.y0) < 400 ? 2 : 1; // 좁은 덩어리는 2배로 키워서 읽는다
-        const cc = document.createElement("canvas");
-        cc.width = Math.max(1, Math.round((b.x1 - b.x0) * k));
-        cc.height = Math.max(1, Math.round((b.y1 - b.y0) * k));
-        cc.getContext("2d").drawImage(c, b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0, 0, 0, cc.width, cc.height);
-        const { data } = await worker.recognize(cc, {}, { blocks: true, text: false });
-        const out = [];
-        for (const bl of data.blocks || [])
-          for (const p of bl.paragraphs || [])
-            for (const l of p.lines || []) {
-              if (!keep(l, l.text.replace(/\s+/g, ""))) continue;
-              out.push({ text: l.text, confidence: l.confidence, bbox: { x0: b.x0 + l.bbox.x0 / k, y0: b.y0 + l.bbox.y0 / k, x1: b.x0 + l.bbox.x1 / k, y1: b.y0 + l.bbox.y1 / k } });
-            }
-        out.sort((p, q) => q.bbox.x0 + q.bbox.x1 - (p.bbox.x0 + p.bbox.x1) || p.bbox.y0 - q.bbox.y0);
-        return out;
+        // Tesseract 는 잘라내는 여백에 민감하다 (좁은 여백이 대체로 가장 좋지만 가장자리 열이 빠지는 경우가 있음).
+        // 좁은 여백으로 먼저 읽고, 신뢰도가 낮은 줄이 있거나 못 읽었으면 여백을 넓혀 다시 읽어 합친다.
+        // 좁은 여백은 윗/아랫글자가 끊기는 일이 있고 넓은 여백은 가장자리 열이 빠지는 일이 있어, 두 가지로 읽고 열마다 더 잘 읽힌 쪽을 고른다
+        const first = await ocrRect(rectOf(b, 4));
+        const more = await ocrRect(rectOf(b, 28));
+        return mergeColumns([...first, ...more]);
       });
       if (lines.length) {
         res.push({ box: b, lines });
