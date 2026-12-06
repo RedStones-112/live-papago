@@ -81,7 +81,8 @@
       if (!res || !res.ok) {
         console.warn("[Live Translate]", res && res.error);
         browser.storage.local.set({ lastError: (res && res.error) || "알 수 없는 오류" });
-        flash(btnText, "⚠ 오류 (설정 확인)");
+        flash(btnText, "⚠ 오류");
+        toast((res && res.error) || "알 수 없는 오류");
         return;
       }
       if (!active()) return; // 응답이 오는 사이 화면 번역/끄기가 눌렸으면 적용하지 않음
@@ -194,6 +195,19 @@
     btnScr.title = overlay ? "번역 지우기" : "화면 번역";
     btnLive.textContent = liveOn ? "⏹" : "⏱";
     btnLive.title = liveOn ? "자동 화면 번역 끄기" : "3초마다 자동 화면 번역 (폰 안에서 번역할 때만 권장)";
+  }
+
+  // 오류 내용을 화면에 바로 보여줌 (설정 화면까지 안 가도 원인을 알 수 있게)
+  function toast(msg) {
+    if (window !== window.top) return;
+    const d = document.createElement("div");
+    d.textContent = "Live Translate: " + msg;
+    d.style.cssText =
+      "all:initial;display:block;position:fixed;left:8px;right:8px;bottom:8px;z-index:2147483647;" +
+      "background:#300;color:#fff;font:12px/1.4 sans-serif;padding:8px;border-radius:6px;" +
+      "white-space:normal;word-break:break-all;max-height:40vh;overflow:auto;";
+    document.documentElement.appendChild(d);
+    setTimeout(() => d.remove(), 10000);
   }
 
   function flash(btn, msg) {
@@ -313,10 +327,11 @@
     screenMode = false;
     sync();
     fab.style.visibility = "";
-    const err = (res && res.error) || "알 수 없는 오류";
+    const err = (res && (res.error || res.message)) || "알 수 없는 오류";
     console.warn("[Live Translate]", err);
     browser.storage.local.set({ lastError: err });
-    flash(btnScr, "⚠ 실패 (설정에서 오류 확인)");
+    flash(btnScr, "⚠ 실패");
+    toast(err);
   }
 
   function drawOverlay(boxes) {
@@ -333,9 +348,10 @@
       const d = document.createElement("div");
       d.textContent = b.text;
       d.style.cssText =
-        `position:absolute;left:${b.x + sx}px;top:${b.y + sy}px;width:${b.w}px;height:${b.h}px;` +
+        // all:initial 로 페이지 CSS(nowrap 등) 상속을 끊고, 상자 안에서 줄바꿈되게 함
+        `all:initial;display:block;position:absolute;left:${b.x + sx}px;top:${b.y + sy}px;width:${b.w}px;height:${b.h}px;` +
         `background:${b.bg};color:${b.fg};font:600 ${fs}px/1.2 sans-serif;overflow:hidden;` +
-        "box-sizing:border-box;pointer-events:none;word-break:break-all;";
+        "box-sizing:border-box;pointer-events:none;white-space:normal;word-break:break-all;text-align:left;";
       overlay.appendChild(d);
     }
     document.documentElement.appendChild(overlay);

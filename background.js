@@ -118,6 +118,11 @@ async function onDevice(texts, source, target) {
 
 const ENGINES = { device: onDevice, ms, deepl, local };
 
+// 0.7부터 기본 엔진이 온디바이스. 예전 버전에서 저장된 엔진 값(ms 등)이 남아 있으면 한 번만 온디바이스로 바꾼다.
+browser.storage.local.get("engineV").then((s) => {
+  if (s.engineV !== 2) browser.storage.local.set({ engine: "device", engineV: 2, lastError: "" });
+});
+
 async function runEngine(texts, source, target) {
   const { engine } = await browser.storage.local.get("engine");
   const first = ENGINES[engine] ? engine : "device";
@@ -137,6 +142,7 @@ async function runEngine(texts, source, target) {
 }
 
 async function translate(texts, source, target) {
+  if (source === "ja-vert") source = "ja";
   const k = (t) => `${target}|${t}`;
   const clean = texts.map((t) => t.replace(/\s+/g, " ").trim());
   const todo = [...new Set(clean.filter((t) => t && !cache.has(k(t))))];
@@ -150,7 +156,8 @@ async function translate(texts, source, target) {
 }
 
 // ---------- 화면 번역: 캡처 -> OCR(Tesseract, 확장 안에서 무료) -> 텍스트 번역 -> 박스 목록 ----------
-const OCR_LANG = { en: "eng", ja: "jpn+eng", "zh-CN": "chi_sim+eng", ko: "kor+eng" };
+// ja-vert: 세로쓰기 일본어(만화 말풍선). 번역은 일본어(ja) 모델을 그대로 씀
+const OCR_LANG = { en: "eng", ja: "jpn+eng", "ja-vert": "jpn_vert", "zh-CN": "chi_sim+eng", ko: "kor+eng" };
 let ocr = null; // {lang, worker}
 
 async function ocrWorker(lang) {
@@ -165,6 +172,8 @@ async function ocrWorker(lang) {
     workerBlobURL: false,
     cacheMethod: "none", // 언어 파일이 확장 안에 있으니 IndexedDB 캐시 불필요
   });
+  // 세로쓰기는 글이 흩어져 있는 화면용 "드문 글자(OSD 포함)" 모드가 훨씬 정확함
+  if (lang === "jpn_vert") await worker.setParameters({ tessedit_pageseg_mode: "12" });
   ocr = { lang, worker };
   return worker;
 }
@@ -225,7 +234,49 @@ async function translateScreen(m) {
   // 문단 단위로 묶어 번역 (줄 단위보다 문맥이 살아서 번역 품질이 좋음)
   // Tesseract가 떨어진 글 덩어리를 한 문단으로 합칠 때가 있어서,
   // 줄 간격이 크거나 글자 크기가 확 바뀌면 새 문단으로 나눈다.
+  const vert = m.source === "ja-vert";
   const groups = [];
+  if (vert) {
+    // 세로쓰기: 한 줄이 세로 열. 옆으로 붙어 있고 세로 범위가 겹치는 열들을 한 말풍선으로 묶고 오른쪽->왼쪽 순서로 읽는다.
+    const cols = [];
+    for (const b of data.blocks || [])
+      for (const p of b.paragraphs || [])
+        for (const l of p.lines || []) {
+          const t = l.text.replace(/\s+/g, "");
+          if (l.confidence < 70 || t.length < 2 || !/\p{L}/u.test(t)) continue;
+          cols.push(l);
+        }
+    const root = cols.map((_, i) => i);
+    const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
+    for (let i = 0; i < cols.length; i++)
+      for (let j = i + 1; j < cols.length; j++) {
+        const a = cols[i].bbox;
+        const b = cols[j].bbox;
+        const wa = a.x1 - a.x0;
+        const wb = b.x1 - b.x0;
+        const gap = Math.max(a.x0, b.x0) - Math.min(a.x1, b.x1); // 두 열 사이 가로 간격
+        const ov = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0); // 세로로 겹치는 길이
+        const minH = Math.min(a.y1 - a.y0, b.y1 - b.y0);
+        const sideBySide = gap <= 0.9 * Math.max(wa, wb) && ov > 0.3 * minH && Math.min(wa, wb) > 0.6 * Math.max(wa, wb);
+        // 같은 열이 위아래로 쪼개져 인식된 경우 (가로로 겹치고 세로 간격이 작음)
+        const xov = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+        const vgap = Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1);
+        const stacked = xov > 0.6 * Math.min(wa, wb) && vgap <= 1.5 * Math.max(wa, wb);
+        if (sideBySide || stacked) root[find(i)] = find(j);
+      }
+    const byRoot = new Map();
+    cols.forEach((l, i) => {
+      const r = find(i);
+      if (!byRoot.has(r)) byRoot.set(r, []);
+      byRoot.get(r).push(l);
+    });
+    // 오른쪽 열부터, 같은 열(가로 위치가 거의 같음)이면 위에서 아래로
+    const order = (p, q) =>
+      Math.abs(p.bbox.x0 + p.bbox.x1 - q.bbox.x0 - q.bbox.x1) < 0.5 * Math.min(p.bbox.x1 - p.bbox.x0, q.bbox.x1 - q.bbox.x0)
+        ? p.bbox.y0 - q.bbox.y0
+        : q.bbox.x0 - p.bbox.x0;
+    for (const g of byRoot.values()) groups.push(g.sort(order));
+  } else
   for (const b of data.blocks || [])
     for (const p of b.paragraphs || []) {
       let cur = null;
@@ -271,7 +322,7 @@ async function translateScreen(m) {
     const x1 = Math.max(...p.lines.map((l) => l.bbox.x1));
     const y0 = Math.min(...p.lines.map((l) => l.bbox.y0));
     const y1 = Math.max(...p.lines.map((l) => l.bbox.y1));
-    const lh = p.lines.reduce((s, l) => s + (l.bbox.y1 - l.bbox.y0), 0) / p.lines.length;
+    const lh = p.lines.reduce((s, l) => s + (vert ? l.bbox.x1 - l.bbox.x0 : l.bbox.y1 - l.bbox.y0), 0) / p.lines.length;
     // 박스 바깥 살짝 모서리 색을 평균 내 배경색으로 사용
     const pts = [px(x0 - 2, y0 - 2), px(x1 + 2, y0 - 2), px(x0 - 2, y1 + 2), px(x1 + 2, y1 + 2)];
     const avg = [0, 1, 2].map((j) => Math.round(pts.reduce((s, q) => s + q[j], 0) / pts.length));
@@ -281,7 +332,7 @@ async function translateScreen(m) {
       y: y0 * ky,
       w: (x1 - x0) * kx,
       h: (y1 - y0) * ky,
-      lh: lh * ky,
+      lh: lh * (vert ? kx : ky),
       text: tr[i],
       bg: `rgb(${avg.join(",")})`,
       fg: lum > 140 ? "#111" : "#fff",
