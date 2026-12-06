@@ -281,6 +281,7 @@
     if (overlay || liveOn) return clearOverlay(); // 자동 모드 중이면 📷는 끄기 버튼
     if (busy) return;
     busy = true;
+    btnScr.textContent = "⏳"; // 누르자마자 반응을 보여준다 (이전 자동 회차가 끝나길 기다리는 동안에도)
     try {
       // 0) 텍스트 번역을 끄고 원문으로 복원한 뒤 캡처 (번역된 글자를 또 번역하면 이중 과금)
       screenMode = true;

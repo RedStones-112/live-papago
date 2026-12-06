@@ -610,6 +610,7 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
     let next = 0;
     const runner = async (wk) => {
       while (next < groups.length) {
+        checkSuperseded(m);
         const i = next++;
         const b = groups[i];
         const lines = await cachedBlock(c, b, async () => {
@@ -665,6 +666,7 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
     let next = 0;
     const runner = async (wk) => {
       while (next < groups.length) {
+        checkSuperseded(m);
         const i = next++;
         const b = groups[i];
         const lines = await cachedBlock(c, b, async () => {
@@ -712,7 +714,23 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
 
 let lastTiming = null;
 
-async function translateScreen(m) {
+// 화면 번역은 한 번에 하나만 (OCR 워커 설정/블록 캐시를 같이 쓰므로 겹치면 결과가 깨짐). 자동(⏱) 회차가 진행 중일 때 새 요청(수동 📷 등)이 오면
+// 자동 회차는 다음 확인 지점에서 중단하고 새 요청을 바로 처리한다.
+let screenSeq = 0;
+let screenChain = Promise.resolve();
+function translateScreen(m) {
+  m._seq = ++screenSeq;
+  const p = screenChain.then(() => translateScreenImpl(m));
+  screenChain = p.catch(() => {});
+  return p;
+}
+const superseded = (m) => m.live && screenSeq !== m._seq;
+function checkSuperseded(m) {
+  if (superseded(m)) throw new Error("새 번역 요청으로 자동 회차를 중단했습니다");
+}
+
+async function translateScreenImpl(m) {
+  checkSuperseded(m);
   const T0 = performance.now();
   const T = {};
   const lap = (n, since) => (T[n] = Math.round(performance.now() - since));
@@ -743,6 +761,7 @@ async function translateScreen(m) {
     console.warn("[Live Translate] 글자 검출기를 못 써서 전체 화면 OCR로 대체:", e);
   }
   lap("검출", tDet);
+  checkSuperseded(m);
   if (textBoxes && OCR_LANG_VERT[m.source]) {
     const g = guessVertical(textBoxes);
     if (g !== null) vert = g;
@@ -761,6 +780,7 @@ async function translateScreen(m) {
         if (t) translate([t], m.source, m.target).catch(() => {});
       }, textBoxes);
     } catch (e) {
+      if (superseded(m)) throw e;
       console.warn("[Live Translate] 덩어리 읽기 실패, 전체 화면 OCR로 대체:", e);
     }
   }
