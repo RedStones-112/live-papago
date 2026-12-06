@@ -173,7 +173,8 @@ async function ocrWorker(lang) {
     cacheMethod: "none", // 언어 파일이 확장 안에 있으니 IndexedDB 캐시 불필요
   });
   // 세로쓰기는 글이 흩어져 있는 화면용 "드문 글자(OSD 포함)" 모드가 훨씬 정확함
-  if (lang === "jpn_vert") await worker.setParameters({ tessedit_pageseg_mode: "12" });
+  // 일본어(만화·이미지)는 기본 모드가 그림 속 글자를 거의 못 찾음 -> "드문 글자" 모드
+  if (lang === "jpn_vert" || lang === "jpn+eng") await worker.setParameters({ tessedit_pageseg_mode: "12" });
   ocr = { lang, worker };
   return worker;
 }
@@ -235,6 +236,7 @@ async function translateScreen(m) {
   // Tesseract가 떨어진 글 덩어리를 한 문단으로 합칠 때가 있어서,
   // 줄 간격이 크거나 글자 크기가 확 바뀌면 새 문단으로 나눈다.
   const vert = m.source === "ja-vert";
+  const sparse = m.source === "ja"; // 드문 글자 모드: 줄이 낱개로 나오므로 가까운 줄끼리 직접 묶는다
   const groups = [];
   if (vert) {
     // 세로쓰기: 한 줄이 세로 열. 옆으로 붙어 있고 세로 범위가 겹치는 열들을 한 말풍선으로 묶고 오른쪽->왼쪽 순서로 읽는다.
@@ -276,6 +278,36 @@ async function translateScreen(m) {
         ? p.bbox.y0 - q.bbox.y0
         : q.bbox.x0 - p.bbox.x0;
     for (const g of byRoot.values()) groups.push(g.sort(order));
+  } else if (sparse) {
+    const rows = [];
+    for (const b of data.blocks || [])
+      for (const p of b.paragraphs || [])
+        for (const l of p.lines || []) {
+          const t = l.text.replace(/\s+/g, "");
+          if (l.confidence < 60 || t.length < 2 || !/\p{L}/u.test(t)) continue;
+          if (t.length < 4 && !/[぀-ヿ一-鿿]/.test(t)) continue; // 그림 속 얼룩이 짧은 영문으로 읽힌 잡음
+          rows.push(l);
+        }
+    const root = rows.map((_, i) => i);
+    const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
+    for (let i = 0; i < rows.length; i++)
+      for (let j = i + 1; j < rows.length; j++) {
+        const a = rows[i].bbox;
+        const b = rows[j].bbox;
+        const ha = a.y1 - a.y0;
+        const hb = b.y1 - b.y0;
+        const vgap = Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1); // 두 줄 사이 세로 간격 (겹치면 음수)
+        const xov = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+        if (vgap <= 0.8 * Math.max(ha, hb) && vgap > -0.3 * Math.min(ha, hb) && xov > 0.3 * Math.min(a.x1 - a.x0, b.x1 - b.x0) && Math.min(ha, hb) > 0.65 * Math.max(ha, hb))
+          root[find(i)] = find(j);
+      }
+    const byRoot = new Map();
+    rows.forEach((l, i) => {
+      const r = find(i);
+      if (!byRoot.has(r)) byRoot.set(r, []);
+      byRoot.get(r).push(l);
+    });
+    for (const g of byRoot.values()) groups.push(g.sort((p, q) => p.bbox.y0 - q.bbox.y0));
   } else
   for (const b of data.blocks || [])
     for (const p of b.paragraphs || []) {
