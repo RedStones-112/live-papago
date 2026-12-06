@@ -197,7 +197,7 @@
       sync();
     });
     btnScr.addEventListener("click", onScreenBtn);
-    fab.append(btnText, btnScr, btnLive, btnVert, btnLang);
+    fab.append(btnScr, btnLive, btnVert, btnLang); // 텍스트 번역 버튼(btnText)은 화면에 붙이지 않는다
     document.documentElement.appendChild(fab);
     updateFab();
   }
@@ -419,6 +419,19 @@
       overlay.appendChild(d);
     }
     document.documentElement.appendChild(overlay);
+    // 번역 글이 서로 겹치면 겹치지 않을 때까지 아래로 내린다 (위에서 아래, 왼쪽에서 오른쪽 순서로 자리를 잡음)
+    const ds = [...overlay.children].sort((p, q) => parseFloat(p.style.top) - parseFloat(q.style.top) || parseFloat(p.style.left) - parseFloat(q.style.left));
+    const placed = [];
+    for (const d of ds) {
+      const r = { x: parseFloat(d.style.left), y: parseFloat(d.style.top), w: d.offsetWidth, h: d.offsetHeight };
+      for (let n = 0; n < 30; n++) {
+        const hit = placed.find((p) => r.x < p.x + p.w && p.x < r.x + r.w && r.y < p.y + p.h && p.y < r.y + r.h);
+        if (!hit) break;
+        r.y = hit.y + hit.h + 4;
+      }
+      d.style.top = r.y + "px";
+      placed.push(r);
+    }
     updateFab();
   }
 

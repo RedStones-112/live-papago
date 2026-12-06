@@ -1,101 +1,146 @@
-// 직접 번역 엔진(영어를 거치지 않음): 일본어 -> 한국어 (sappho192/aihub-ja-ko-translator, int8 ONNX).
-// 실제 일은 모듈 워커(direct-worker.mjs)가 한다. 첫 사용 때만 모델을 올리고, 한동안 안 쓰면 워커를 끝내 메모리를 돌려준다.
+// 직접 번역 엔진(영어를 거치지 않음): 일본어/중국어 -> 한국어.
+// 실제 일은 모듈 워커(direct-worker.mjs)가 한다. 워커는 2개까지: 1번은 글자 검출 + 번역, 2번은 번역만 (문장을 나눠 동시에 번역).
+// 첫 사용 때만 모델을 올리고, 한동안 안 쓰면 워커를 끝내 메모리를 돌려준다.
 // 클래식 스크립트로 background.js 보다 먼저 로드된다 (direct 객체를 전역으로 노출).
 const direct = (() => {
   const PAIRS = new Set(["ja>ko", "zh-CN>ko"]); // 확장 설정의 언어 코드 기준
   const WORKER_PAIR = { "ja>ko": "ja>ko", "zh-CN>ko": "zh>ko" };
-  const IDLE_MS = 180000; // 3분 안 쓰면 워커 종료 (메모리 회수)
+  const IDLE_MS = [180000, 60000]; // 1번 3분, 2번 1분 안 쓰면 종료 (메모리 회수)
   const INIT_TIMEOUT = 300000;
   const RUN_TIMEOUT = 120000;
+  const cfg = { secondMinLoad: 40 }; // 1번 워커에 이만큼(글자 수) 이상 밀려 있을 때만 2번 워커를 띄운다
 
-  let worker = null;
-  let ready = null;
-  let serial = 0;
-  let idle = null;
-  const pending = new Map();
-  const loaded = new Set(); // 모델이 올라간 쌍
+  function makeSlot(idx) {
+    const s = { idx, worker: null, ready: null, serial: 0, idle: null, pending: new Map(), loaded: new Set(), inits: new Map(), chain: Promise.resolve(), load: 0 };
 
-  function reset(err) {
-    clearTimeout(idle);
-    if (worker) worker.terminate();
-    worker = null;
-    ready = null;
-    loaded.clear();
-    for (const p of pending.values()) {
-      clearTimeout(p.timer);
-      p.reject(err);
-    }
-    pending.clear();
-  }
-
-  function call(ms, name, ...args) {
-    return callT(ms, [], name, ...args);
-  }
-  function callT(ms, transfer, name, ...args) {
-    return new Promise((resolve, reject) => {
-      const id = ++serial;
-      const timer = setTimeout(() => reset(new Error("직접 번역 엔진이 응답하지 않아 다시 시작합니다")), ms);
-      pending.set(id, { resolve, reject, timer });
-      worker.postMessage({ id, name, args }, transfer);
-    });
-  }
-
-  function start() {
-    if (ready) return ready;
-    ready = (async () => {
-      worker = new Worker(browser.runtime.getURL("direct-worker.mjs"), { type: "module" });
-      worker.addEventListener("message", ({ data: { id, result, error } }) => {
-        const p = pending.get(id);
-        if (!p) return;
-        pending.delete(id);
+    s.reset = (err) => {
+      clearTimeout(s.idle);
+      if (s.worker) s.worker.terminate();
+      s.worker = null;
+      s.ready = null;
+      s.loaded.clear();
+      s.inits.clear();
+      s.load = 0;
+      for (const p of s.pending.values()) {
         clearTimeout(p.timer);
-        if (error !== undefined) p.reject(new Error(error.message || "worker error"));
-        else p.resolve(result);
+        p.reject(err);
+      }
+      s.pending.clear();
+    };
+
+    s.callT = (ms, transfer, name, ...args) =>
+      new Promise((resolve, reject) => {
+        const id = ++s.serial;
+        const timer = setTimeout(() => s.reset(new Error("직접 번역 엔진이 응답하지 않아 다시 시작합니다")), ms);
+        s.pending.set(id, { resolve, reject, timer });
+        s.worker.postMessage({ id, name, args }, transfer);
       });
-      worker.addEventListener("error", (e) => {
-        console.error("[Live Translate] 직접 번역 워커 오류", e.message);
-        reset(new Error("직접 번역 워커 오류: " + e.message));
+    s.call = (ms, name, ...args) => s.callT(ms, [], name, ...args);
+
+    s.start = () => {
+      if (s.ready) return s.ready;
+      s.ready = (async () => {
+        s.worker = new Worker(browser.runtime.getURL("direct-worker.mjs"), { type: "module" });
+        s.worker.addEventListener("message", ({ data: { id, result, error } }) => {
+          const p = s.pending.get(id);
+          if (!p) return;
+          s.pending.delete(id);
+          clearTimeout(p.timer);
+          if (error !== undefined) p.reject(new Error(error.message || "worker error"));
+          else p.resolve(result);
+        });
+        s.worker.addEventListener("error", (e) => {
+          console.error("[Live Translate] 직접 번역 워커 오류", e.message);
+          s.reset(new Error("직접 번역 워커 오류: " + e.message));
+        });
+      })().catch((e) => {
+        s.reset(e);
+        throw e;
       });
-    })().catch((e) => {
-      reset(e);
-      throw e;
-    });
-    return ready;
+      return s.ready;
+    };
+
+    // 작업 하나: 필요한 모델을 올린 뒤 실행. 끝나면 유휴 타이머를 다시 건다.
+    s.job = async (pair, fn) => {
+      await s.start();
+      clearTimeout(s.idle);
+      try {
+        if (!s.loaded.has(pair)) {
+          let p = s.inits.get(pair); // 미리 올리는 중이면 그걸 기다린다 (중복 로딩 방지)
+          if (!p) {
+            p = s.call(INIT_TIMEOUT, "init", { base: browser.runtime.getURL(""), pair }).then(() => void s.loaded.add(pair)).finally(() => s.inits.delete(pair));
+            s.inits.set(pair, p);
+          }
+          await p; // 첫 사용: 모델 올리기
+        }
+        return await fn();
+      } finally {
+        clearTimeout(s.idle);
+        s.idle = setTimeout(() => s.reset(new Error("idle")), IDLE_MS[idx]);
+      }
+    };
+
+    // 이 워커의 작업 줄에 순서대로 넣는다
+    s.enqueue = (fn) => {
+      const p = s.chain.then(fn);
+      s.chain = p.catch(() => {});
+      return p;
+    };
+    return s;
   }
 
-  let chain = Promise.resolve();
+  const slots = [makeSlot(0), makeSlot(1)];
 
-  // 작업 하나: 필요한 모델을 올린 뒤 실행. 끝나면 유휴 타이머를 다시 건다.
-  async function job(pair, fn) {
-    await start();
-    clearTimeout(idle);
+  // 문장 하나(또는 짧은 글)를 번역할 워커 고르기: 일이 덜 밀린 쪽. 2번은 이미 올라가 있을 때만 쓰고, 1번이 많이 밀리면 뒤에서 올려 둔다.
+  function pick(pair, chars) {
+    const [a, b] = slots;
+    if (b.loaded.has(pair) && b.load < a.load) return b;
+    if (!b.loaded.has(pair) && !b.inits.has(pair) && a.load >= cfg.secondMinLoad) {
+      b.job(pair, async () => {}).catch(() => {}); // 모델만 미리 올린다 (기다리지 않음)
+    }
+    return a;
+  }
+
+  // 글을 문장으로 나눈다 (워커와 같은 규칙)
+  function sentences(s) {
+    const parts = s.match(/[^。！？!?\n]+[。！？!?]*|[。！？!?]+/g) || [s];
+    return parts.map((p) => p.trim()).filter(Boolean);
+  }
+
+  async function runUnit(pair, sentence) {
+    const slot = pick(pair, sentence.length);
+    slot.load += sentence.length;
     try {
-      if (!loaded.has(pair)) {
-        await call(INIT_TIMEOUT, "init", { base: browser.runtime.getURL(""), pair }); // 첫 사용: 모델 올리기
-        loaded.add(pair);
-      }
-      return await fn();
+      const r = await slot.enqueue(() => slot.job(pair, () => slot.call(RUN_TIMEOUT, "translate", { pair, texts: [sentence] })));
+      return r[0];
     } finally {
-      clearTimeout(idle);
-      idle = setTimeout(() => reset(new Error("idle")), IDLE_MS);
+      slot.load -= sentence.length;
     }
   }
-
-  const run = (texts, pair) => job(pair, () => call(RUN_TIMEOUT, "translate", { pair, texts }));
 
   return {
-    // 글자 영역 검출: RGBA 픽셀(w x h, 32의 배수)을 워커로 넘겨 상자 목록을 받는다
+    _slots: slots, // 진단용
+    _cfg: cfg,
+    // 글자 영역 검출: RGBA 픽셀(w x h, 32의 배수)을 1번 워커로 넘겨 상자 목록을 받는다
     detect(rgba, w, h) {
-      const p = chain.then(() => job("det", () => callT(RUN_TIMEOUT, [rgba], "detect", { data: rgba, w, h })));
-      chain = p.catch(() => {});
-      return p;
+      const s = slots[0];
+      return s.enqueue(() => s.job("det", () => s.callT(RUN_TIMEOUT, [rgba], "detect", { data: rgba, w, h })));
     },
     supports: (source, target) => PAIRS.has(`${source}>${target}`),
-    translate(texts, source, target) {
+    // 글마다 문장으로 나눠 가능한 워커에 흩어 번역하고 다시 합친다
+    async translate(texts, source, target) {
       const pair = WORKER_PAIR[`${source}>${target}`];
-      const p = chain.then(() => run(texts, pair));
-      chain = p.catch(() => {});
-      return p;
+      const units = texts.map(sentences);
+      const flat = [];
+      units.forEach((u, i) => u.forEach((s) => flat.push([i, s])));
+      // 긴 문장부터 던져야 두 워커의 끝나는 시간이 비슷해진다
+      const order = flat.map((_, k) => k).sort((p, q) => flat[q][1].length - flat[p][1].length);
+      const out = new Array(flat.length);
+      // 워커 선택은 호출 시점의 밀린 양을 보므로, 하나씩 순서대로 "배정"만 먼저 하고 결과는 동시에 기다린다
+      await Promise.all(order.map((k) => runUnit(pair, flat[k][1]).then((r) => (out[k] = r))));
+      const res = units.map(() => []);
+      flat.forEach(([i], k) => res[i].push(out[k]));
+      return res.map((r) => r.join(" "));
     },
   };
 })();

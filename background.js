@@ -619,7 +619,21 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
           // 세로로 긴 상자(열)마다 그 높이의 70% 이상을 덮는 줄이 있고 신뢰도가 충분하면 끊기거나 빠진 열이 없다고 보고 한 번만 읽는다
           const colsOk = b.boxes.filter((q) => q.y1 - q.y0 >= 1.5 * (q.x1 - q.x0)).every((q) =>
             first.some((l) => Math.min(l.bbox.x1, q.x1) - Math.max(l.bbox.x0, q.x0) > 0.3 * (q.x1 - q.x0) && l.bbox.y1 - l.bbox.y0 >= 0.7 * (q.y1 - q.y0)));
-          if (first.length && colsOk && first.every((l) => l.confidence >= 80)) return first;
+          // 열 개수: 세로 상자들의 가로 구간을 합쳐 (구간 길이 / 열 폭) 으로 어림한다. 어림이 많아도 다시 읽을 뿐이라 안전하다
+        const tall = b.boxes.filter((q) => q.y1 - q.y0 >= 1.5 * (q.x1 - q.x0));
+        const ws = tall.map((q) => q.x1 - q.x0).sort((p, q) => p - q);
+        const medW = ws.length ? ws[ws.length >> 1] : 1;
+        let cols = 0;
+        let cur = null;
+        for (const q of [...tall].sort((p, q) => p.x0 - q.x0)) {
+          if (cur && q.x0 < cur.x1) cur.x1 = Math.max(cur.x1, q.x1);
+          else {
+            if (cur) cols += Math.max(1, Math.round((cur.x1 - cur.x0) / (0.75 * medW)));
+            cur = { x0: q.x0, x1: q.x1 };
+          }
+        }
+        if (cur) cols += Math.max(1, Math.round((cur.x1 - cur.x0) / (0.75 * medW)));
+        if (first.length && first.length >= cols && colsOk && first.every((l) => l.confidence >= 80)) return first;
           const more = await ocrRect(rectOf(b, 28), wk, k0);
           // 그래도 열이 모자라면 배율을 줄여(굵은 글자) 한 번 더 읽는다
           const cands = [...first, ...more];
