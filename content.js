@@ -97,6 +97,16 @@
     }
   }
 
+  // 동적 페이지(무한 스크롤 등)에서 사라진 노드를 계속 쥐고 있지 않도록 주기적으로 정리
+  setInterval(() => {
+    for (const n of done) if (!n.isConnected) done.delete(n);
+    for (const el of pending.keys())
+      if (!el.isConnected) {
+        io.unobserve(el);
+        pending.delete(el);
+      }
+  }, 30000);
+
   function restoreText() {
     for (const n of done) {
       const s = state.get(n);

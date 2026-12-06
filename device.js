@@ -13,13 +13,28 @@ const device = (() => {
   const pending = new Map();
   const loaded = []; // 최근에 쓴 순서로 "from>to" 목록
 
-  function call(name, ...args) {
+  // 워커가 죽었거나(wasm Aborted) 응답이 없으면 통째로 버리고 다음 호출에서 새로 시작 (메모리 회수 + 영구 대기 방지)
+  function reset(err) {
+    if (worker) worker.terminate();
+    worker = null;
+    ready = null;
+    loaded.length = 0;
+    for (const p of pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    pending.clear();
+  }
+
+  function callT(transfer, name, ...args) {
     return new Promise((resolve, reject) => {
       const id = ++serial;
-      pending.set(id, { resolve, reject });
-      worker.postMessage({ id, name, args });
+      const timer = setTimeout(() => reset(new Error("번역 엔진이 응답하지 않아 다시 시작합니다")), 120000);
+      pending.set(id, { resolve, reject, timer });
+      worker.postMessage({ id, name, args }, transfer);
     });
   }
+  const call = (name, ...args) => callT([], name, ...args);
 
   function start() {
     if (ready) return ready;
@@ -29,10 +44,16 @@ const device = (() => {
         const p = pending.get(id);
         if (!p) return;
         pending.delete(id);
-        if (error !== undefined) p.reject(new Error(error.message || "worker error"));
-        else p.resolve(result);
+        clearTimeout(p.timer);
+        if (error !== undefined) {
+          p.reject(new Error(error.message || "worker error"));
+          if (/Aborted/.test(error.message || "")) reset(new Error("번역 엔진이 중단되어 다시 시작합니다"));
+        } else p.resolve(result);
       });
-      worker.addEventListener("error", (e) => console.error("[Live Translate] 번역 워커 오류", e.message));
+      worker.addEventListener("error", (e) => {
+        console.error("[Live Translate] 번역 워커 오류", e.message);
+        reset(new Error("번역 워커 오류: " + e.message));
+      });
       await call("initialize", { cacheSize: 4096, useNativeIntGemm: false });
       const res = await fetch(browser.runtime.getURL("models/index.json"));
       if (!res.ok) throw new Error("번역 모델이 확장에 들어 있지 않습니다 (scripts/fetch_models.py 실행 후 다시 빌드)");
@@ -66,7 +87,8 @@ const device = (() => {
       fetchBuf(f.lex),
       ...(f.vocab ? [fetchBuf(f.vocab)] : [fetchBuf(f.srcvocab), fetchBuf(f.trgvocab)]),
     ]);
-    await call("loadTranslationModel", { from, to }, {
+    // 버퍼를 복사하지 않고 워커로 넘김 (전송 후 이쪽 메모리는 즉시 비워짐)
+    await callT([model, shortlist, ...vocabs], "loadTranslationModel", { from, to }, {
       model,
       shortlist,
       vocabs,
