@@ -149,16 +149,21 @@ async function runEngine(texts, source, target) {
   throw firstErr;
 }
 
+const inflight = new Map(); // 번역 중인 글 -> promise
 async function translate(texts, source, target) {
   const k = (t) => `${target}|${t}`;
   const clean = texts.map((t) => t.replace(/\s+/g, " ").trim());
-  const todo = [...new Set(clean.filter((t) => t && !cache.has(k(t))))];
+  const todo = [...new Set(clean.filter((t) => t && !cache.has(k(t)) && !inflight.has(k(t))))];
   if (todo.length) {
-    const out = await runEngine(todo, source, target);
-    bump({ textCalls: 1, textChars: todo.reduce((s, t) => s + t.length, 0) });
-    todo.forEach((t, i) => cache.set(k(t), out[i]));
-    while (cache.size > 3000) cache.delete(cache.keys().next().value); // 오래 돌려도 메모리가 늘지 않게
+    const p = runEngine(todo, source, target).then((out) => {
+      bump({ textCalls: 1, textChars: todo.reduce((s, t) => s + t.length, 0) });
+      todo.forEach((t, i) => cache.set(k(t), out[i]));
+      while (cache.size > 3000) cache.delete(cache.keys().next().value); // 오래 돌려도 메모리가 늘지 않게
+    });
+    todo.forEach((t) => inflight.set(k(t), p));
+    p.catch(() => {}).then(() => todo.forEach((t) => inflight.delete(k(t))));
   }
+  await Promise.all(clean.map((t) => inflight.get(k(t))).filter(Boolean));
   return clean.map((t) => cache.get(k(t)) || "");
 }
 
@@ -356,11 +361,66 @@ async function readBubbles(worker, c, minLatin) {
   return res;
 }
 
+// 줄 목록 -> 한 문단 글. 번역할 가치가 없으면 "" (잡음/이미 한국어)
+function cleanPara(lines, m, vert) {
+  const cjk = /^(ja|zh)/.test(m.source) || vert;
+  let text = lines.map((l) => l.text.trim()).join(cjk ? "" : " ");
+  // Tesseract는 일본어/중국어 글자 사이에 공백을 넣음 → 한자/가나 사이 공백 제거
+  text = trimNoise(text);
+  if (cjk) text = text.replace(/(?<=[　-ヿ一-鿿가-힣＀-￯])\s+(?=[　-ヿ一-鿿가-힣＀-￯])/g, "");
+  // 일본어/중국어 글 가장자리에 붙은 짧은 영문 잡음(JNN, tr 등) 제거
+  if (cjk && m.source !== "en") text = text.replace(/^[A-Za-z0-9]{1,4}(?=[぀-ヿ一-鿿])/, "").replace(/(?<=[぀-ヿ一-鿿…？！])[A-Za-z0-9]{1,4}$/, "");
+  if (text.replace(/[^\p{L}\p{N}]/gu, "").length < 2) return "";
+  if (m.target === "ko" && /[가-힣]/.test(text) && !/[A-Za-z぀-ヿ一-鿿]/.test(text)) return "";
+  return text;
+}
+
+// 덩어리 결과 재사용: 같은 자리에서 모양이 거의 같은 덩어리는 OCR(과 번역)을 다시 하지 않는다.
+// 글이 없던 덩어리(그림 무늬 등)도 기억해 두어 회차마다 헛수고하지 않는다.
+let blockCache = { key: "", items: [] };
+function blockSig(c, b) {
+  const t = document.createElement("canvas");
+  t.width = 24;
+  t.height = 24;
+  const g = t.getContext("2d", { willReadFrequently: true });
+  g.drawImage(c, b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0, 0, 0, 24, 24);
+  const d = g.getImageData(0, 0, 24, 24).data;
+  const px = new Uint8Array(576);
+  for (let i = 0; i < 576; i++) px[i] = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8;
+  return px;
+}
+function rectIou(a, b) {
+  const i = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)) * Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
+  return i / ((a.x1 - a.x0) * (a.y1 - a.y0) + (b.x1 - b.x0) * (b.y1 - b.y0) - i);
+}
+async function cachedBlock(c, b, compute) {
+  const sg = blockSig(c, b);
+  const hit = blockCache.items.find((it) => {
+    if (rectIou(it.b, b) < 0.8) return false;
+    let diff = 0;
+    for (let i = 0; i < 576; i++) diff += Math.abs(it.sg[i] - sg[i]);
+    return diff / 576 < 10;
+  });
+  if (hit) {
+    hit.t = Date.now();
+    return hit.lines;
+  }
+  const lines = await compute();
+  blockCache.items.push({ b: { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }, sg, lines, t: Date.now() });
+  if (blockCache.items.length > 80) {
+    blockCache.items.sort((p, q) => q.t - p.t);
+    blockCache.items.length = 60;
+  }
+  return lines;
+}
+
 // ---------- 글자 덩어리 검출 (PP-OCRv5 det): 말풍선 모양/밝기와 무관하게 글자가 있는 곳을 찾아, 한 덩어리씩 잘라 읽는다 ----------
 // 흐름: 검출기가 글자 상자(줄/열 단위)를 찾음 -> 가까운 상자끼리 한 덩어리로 묶음 -> 덩어리마다 잘라서 Tesseract 로 읽음
 // 반환: [{box, lines:[{text,confidence,bbox}]}] (읽은 글자가 있는 덩어리만). 검출기를 못 쓰면 예외 -> 호출한 쪽이 전체 화면 OCR 로 대체
 const SCRIPT_RE = /[぀-ヿ一-鿿가-힣]/;
-async function detectBlocks(worker, c, m, vert) {
+async function detectBlocks(worker, c, m, vert, onBlock) {
+  const ctxKey = `${m.source}|${vert ? "v" : "h"}|${c.width}x${c.height}`;
+  if (blockCache.key !== ctxKey) blockCache = { key: ctxKey, items: [] }; // 언어/방향/화면 크기가 바뀌면 비움
   const minLatin = m.source === "en" ? 2 : 4;
   const r = Math.min(1, 1280 / Math.max(c.width, c.height));
   const w = Math.max(32, Math.round((c.width * r) / 32) * 32);
@@ -444,22 +504,26 @@ async function detectBlocks(worker, c, m, vert) {
   if (vert) {
     // 세로쓰기: 덩어리(말풍선) 하나를 통째로 잘라 읽는다 (열 순서는 오른쪽 -> 왼쪽)
     for (const b of groups) {
-      const k = Math.min(b.x1 - b.x0, b.y1 - b.y0) < 400 ? 2 : 1; // 좁은 덩어리는 2배로 키워서 읽는다
-      const cc = document.createElement("canvas");
-      cc.width = Math.max(1, Math.round((b.x1 - b.x0) * k));
-      cc.height = Math.max(1, Math.round((b.y1 - b.y0) * k));
-      cc.getContext("2d").drawImage(c, b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0, 0, 0, cc.width, cc.height);
-      const { data } = await worker.recognize(cc, {}, { blocks: true, text: false });
-      const lines = [];
-      for (const bl of data.blocks || [])
-        for (const p of bl.paragraphs || [])
-          for (const l of p.lines || []) {
-            if (!keep(l, l.text.replace(/\s+/g, ""))) continue;
-            lines.push({ text: l.text, confidence: l.confidence, bbox: { x0: b.x0 + l.bbox.x0 / k, y0: b.y0 + l.bbox.y0 / k, x1: b.x0 + l.bbox.x1 / k, y1: b.y0 + l.bbox.y1 / k } });
-          }
+      const lines = await cachedBlock(c, b, async () => {
+        const k = Math.min(b.x1 - b.x0, b.y1 - b.y0) < 400 ? 2 : 1; // 좁은 덩어리는 2배로 키워서 읽는다
+        const cc = document.createElement("canvas");
+        cc.width = Math.max(1, Math.round((b.x1 - b.x0) * k));
+        cc.height = Math.max(1, Math.round((b.y1 - b.y0) * k));
+        cc.getContext("2d").drawImage(c, b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0, 0, 0, cc.width, cc.height);
+        const { data } = await worker.recognize(cc, {}, { blocks: true, text: false });
+        const out = [];
+        for (const bl of data.blocks || [])
+          for (const p of bl.paragraphs || [])
+            for (const l of p.lines || []) {
+              if (!keep(l, l.text.replace(/\s+/g, ""))) continue;
+              out.push({ text: l.text, confidence: l.confidence, bbox: { x0: b.x0 + l.bbox.x0 / k, y0: b.y0 + l.bbox.y0 / k, x1: b.x0 + l.bbox.x1 / k, y1: b.y0 + l.bbox.y1 / k } });
+            }
+        out.sort((p, q) => q.bbox.x0 + q.bbox.x1 - (p.bbox.x0 + p.bbox.x1) || p.bbox.y0 - q.bbox.y0);
+        return out;
+      });
       if (lines.length) {
-        lines.sort((p, q) => q.bbox.x0 + q.bbox.x1 - (p.bbox.x0 + p.bbox.x1) || p.bbox.y0 - q.bbox.y0);
         res.push({ box: b, lines });
+        onBlock?.(lines); // 읽는 즉시 번역을 시작해 다음 덩어리 OCR 과 겹친다
       }
     }
     return res;
@@ -469,34 +533,38 @@ async function detectBlocks(worker, c, m, vert) {
   try {
     let left = 40; // 한 회차에 읽을 줄 수 상한
     for (const b of groups) {
-      const lines = [];
-      for (const bx of b.boxes) {
-        const bh = bx.y1 - bx.y0;
-        if (left <= 0 || bh < 12) continue;
-        left--;
-        for (const pad of [10, 30]) {
-          // 여백을 넓혀 한 번 더 읽으면 잡히는 경우가 있음 (신뢰도가 낮을 때만)
-          const x0 = Math.max(0, bx.x0 - pad);
-          const y0 = Math.max(0, bx.y0 - pad);
-          const x1 = Math.min(c.width, bx.x1 + pad);
-          const y1 = Math.min(c.height, bx.y1 + pad);
-          const k = Math.min(4, Math.max(1, 90 / bh));
-          const cc = document.createElement("canvas");
-          cc.width = Math.max(1, Math.round((x1 - x0) * k));
-          cc.height = Math.max(1, Math.round((y1 - y0) * k));
-          cc.getContext("2d").drawImage(c, x0, y0, x1 - x0, y1 - y0, 0, 0, cc.width, cc.height);
-          const r2 = await worker.recognize(cc, {}, { text: true });
-          const tx = (r2.data.text || "").replace(/\s+/g, "");
-          const l = { text: r2.data.text.trim(), confidence: r2.data.confidence, bbox: { x0: bx.x0, y0: bx.y0, x1: bx.x1, y1: bx.y1 } };
-          if (keep(l, tx)) {
-            lines.push(l);
-            break;
+      const lines = await cachedBlock(c, b, async () => {
+        const out = [];
+        for (const bx of b.boxes) {
+          const bh = bx.y1 - bx.y0;
+          if (left <= 0 || bh < 12) continue;
+          left--;
+          for (const pad of [10, 30]) {
+            // 여백을 넓혀 한 번 더 읽으면 잡히는 경우가 있음 (신뢰도가 낮을 때만)
+            const x0 = Math.max(0, bx.x0 - pad);
+            const y0 = Math.max(0, bx.y0 - pad);
+            const x1 = Math.min(c.width, bx.x1 + pad);
+            const y1 = Math.min(c.height, bx.y1 + pad);
+            const k = Math.min(4, Math.max(1, 90 / bh));
+            const cc = document.createElement("canvas");
+            cc.width = Math.max(1, Math.round((x1 - x0) * k));
+            cc.height = Math.max(1, Math.round((y1 - y0) * k));
+            cc.getContext("2d").drawImage(c, x0, y0, x1 - x0, y1 - y0, 0, 0, cc.width, cc.height);
+            const r2 = await worker.recognize(cc, {}, { text: true });
+            const tx = (r2.data.text || "").replace(/\s+/g, "");
+            const l = { text: r2.data.text.trim(), confidence: r2.data.confidence, bbox: { x0: bx.x0, y0: bx.y0, x1: bx.x1, y1: bx.y1 } };
+            if (keep(l, tx)) {
+              out.push(l);
+              break;
+            }
           }
         }
-      }
+        out.sort((p, q) => p.bbox.y0 - q.bbox.y0 || p.bbox.x0 - q.bbox.x0);
+        return out;
+      });
       if (lines.length) {
-        lines.sort((p, q) => p.bbox.y0 - q.bbox.y0 || p.bbox.x0 - q.bbox.x0);
         res.push({ box: b, lines });
+        onBlock?.(lines);
       }
     }
   } finally {
@@ -528,7 +596,11 @@ async function translateScreen(m) {
   // 1순위: 글자 검출기로 덩어리를 찾아 읽기. 검출기를 못 쓰면(모델 없음/폰에서 실패) 예전 방식(전체 화면 OCR)으로 대체
   let blocks = null;
   try {
-    blocks = await detectBlocks(worker, c, m, vert);
+    // 덩어리를 읽는 대로 번역을 미리 시작 (번역은 다른 워커에서 돌아서 다음 덩어리 OCR 과 겹침). 결과는 번역 캐시로 합쳐진다.
+    blocks = await detectBlocks(worker, c, m, vert, (lines) => {
+      const t = cleanPara(lines, m, vert);
+      if (t) translate([t], m.source, m.target).catch(() => {});
+    });
   } catch (e) {
     console.warn("[Live Translate] 글자 검출기를 못 써서 전체 화면 OCR로 대체:", e);
   }
@@ -634,15 +706,8 @@ async function translateScreen(m) {
   const cjk = /^(ja|zh)/.test(m.source) || vert;
   const paras = [];
   for (const lines of groups) {
-    let text = lines.map((l) => l.text.trim()).join(cjk ? "" : " ");
-    // Tesseract는 일본어/중국어 글자 사이에 공백을 넣음 → 한자/가나 사이 공백 제거
-    text = trimNoise(text);
-    if (cjk) text = text.replace(/(?<=[　-ヿ一-鿿가-힣＀-￯])\s+(?=[　-ヿ一-鿿가-힣＀-￯])/g, "");
-    // 일본어/중국어 글 가장자리에 붙은 짧은 영문 잡음(JNN, tr 등) 제거
-    if (cjk && m.source !== "en") text = text.replace(/^[A-Za-z0-9]{1,4}(?=[぀-ヿ一-鿿])/, "").replace(/(?<=[぀-ヿ一-鿿…？！])[A-Za-z0-9]{1,4}$/, "");
-    if (text.replace(/[^\p{L}\p{N}]/gu, "").length < 2) continue;
-    if (m.target === "ko" && /[가-힣]/.test(text) && !/[A-Za-z぀-ヿ一-鿿]/.test(text)) continue;
-    paras.push({ lines, text });
+    const text = cleanPara(lines, m, vert);
+    if (text) paras.push({ lines, text });
   }
   if (!paras.length) {
     if (m.live) lastThumb = { key: tkey, px: tpx };
