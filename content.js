@@ -143,7 +143,7 @@
   let btnScr = null;
   let busy = false;
   let btnLive = null;
-  let btnLang = null; // 원문 언어 전환 (EN→JA→ZH→KO)
+  let btnLang = null; // 원문 언어 전환 (EN→JA→ZH)
   let btnVert = null; // ↔/↕ 글 방향(가로쓰기/세로쓰기) 전환: 화면 번역(OCR)에 적용
   let liveOn = false; // ⏱ 3초마다 자동 화면 번역 (온디바이스 전용이라 횟수 제한 없음)
   let liveTimer = null;
@@ -154,7 +154,6 @@
     { code: "en", short: "EN", name: "영어" },
     { code: "ja", short: "JA", name: "일본어" },
     { code: "zh-CN", short: "ZH", name: "중국어(간체)" },
-    { code: "ko", short: "KO", name: "한국어" },
   ];
 
   // 오른쪽 가장자리에 붙는 작은 아이콘 버튼 (화면을 최대한 덜 가리도록)
@@ -216,7 +215,7 @@
     btnLang.title = `원문 언어: ${L.name} (누르면 변경). 이미지 속 글자 인식(OCR)이 이 언어로 동작합니다`;
     btnVert.textContent = cfg.vertical ? "↕" : "↔";
     btnVert.title = cfg.vertical
-      ? "글 방향: 세로쓰기 (누르면 가로쓰기) — 일본어/중국어/한국어만 적용"
+      ? "글 방향: 세로쓰기 (누르면 가로쓰기) — 일본어/중국어만 적용"
       : "글 방향: 가로쓰기 (누르면 세로쓰기)";
     btnLive.textContent = liveOn ? "⏹" : "⏱";
     btnLive.title = liveOn ? "자동 화면 번역 끄기" : "3초마다 자동 화면 번역 (폰 안에서 번역할 때만 권장)";

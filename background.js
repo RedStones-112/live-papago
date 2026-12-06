@@ -156,8 +156,8 @@ async function translate(texts, source, target) {
 
 // ---------- 화면 번역: 캡처 -> OCR(Tesseract, 확장 안에서 무료) -> 텍스트 번역 -> 박스 목록 ----------
 // 가로쓰기 / 세로쓰기(만화 말풍선 등) OCR 언어. 영어는 세로쓰기 데이터가 없어 가로로 처리
-const OCR_LANG = { en: "eng", ja: "jpn+eng", "zh-CN": "chi_sim+eng", ko: "kor+eng" };
-const OCR_LANG_VERT = { ja: "jpn_vert", "zh-CN": "chi_sim_vert", ko: "kor_vert" };
+const OCR_LANG = { en: "eng", ja: "jpn+eng", "zh-CN": "chi_sim+eng" };
+const OCR_LANG_VERT = { ja: "jpn_vert", "zh-CN": "chi_sim_vert" };
 let ocr = null; // {lang, worker}
 
 async function ocrWorker(lang) {

@@ -1,7 +1,7 @@
 """Mozilla Firefox Translations 모델을 내려받아 models/ 에 배치한다 (MPL-2.0).
 
 사용:  python scripts/fetch_models.py [쌍 ...]      예) enko koen jaen zhen
-기본값: enko koen jaen zhen   (영어<->한국어, 일본어->영어, 중국어(간체)->영어)
+기본값: enko jaen zhen   (영어->한국어, 일본어->영어, 중국어(간체)->영어)
 
 - 목록: Mozilla Remote Settings(translations-models) - Firefox가 쓰는 것과 같은 공개 데이터
 - 각 파일의 sha256을 레코드의 hash와 대조해 검증한 뒤 저장
@@ -17,7 +17,7 @@ import urllib.request
 
 API = "https://firefox.settings.services.mozilla.com/v1"
 CODES = {"en": "en", "ko": "ko", "ja": "ja", "zh": "zh-Hans", "zh-Hant": "zh-Hant"}
-DEFAULT = ["enko", "koen", "jaen", "zhen"]
+DEFAULT = ["enko", "jaen", "zhen"]
 
 
 def get(url):
