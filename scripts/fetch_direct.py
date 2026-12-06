@@ -22,7 +22,6 @@ MODEL = os.path.join(ROOT, "models-direct", "ja-ko")
 HF = "https://huggingface.co/sappho192/aihub-ja-ko-translator/resolve/main/"
 HF_FILES = {
     "onnxq/encoder_model.onnx": "encoder.onnx",
-    "onnxq/decoder_model_merged.onnx": "decoder.onnx",
     "src_tokenizer/vocab.txt": "src_vocab.txt",
     "trg_tokenizer/tokenizer.json": "trg_tokenizer.json",
     "trg_tokenizer/tokenizer_config.json": "trg_tokenizer_config.json",
@@ -71,6 +70,7 @@ def main():
         if not os.path.exists(path):
             print("다운로드", src, flush=True)
             open(path, "wb").write(get(HF + src))
+    # 디코더(cross.onnx, step.onnx)는 원본 fp32 가중치에서 scripts/convert_ja_cache.py 로 만든다 (교차 주의 K/V 한 번만 계산)
     # 글자 영역 검출기 PP-OCRv5 mobile det (Apache-2.0, 4.8MB): sha256 은 HF 가 알려주는 값으로 검증
     det = os.path.join(ROOT, "models-direct", "det")
     os.makedirs(det, exist_ok=True)

@@ -6,7 +6,8 @@ let LIB = "";
 let MODELS = "";
 const loaded = new Set();
 let enc = null; // 일본어(ja->ko) 모델
-let dec = null;
+let cross = null; // 일본어: 교차 주의 K/V 를 한 번만 계산하는 모델
+let step = null; // 일본어: 한 글자씩 도는 디코더 (자기 주의 KV 캐시 + 미리 계산한 교차 K/V)
 let vocab = null; // 일본어 wordpiece: 토큰 -> id
 let tok = null; // kuromoji tokenizer
 let trg = null; // 한국어 디코딩용 tokenizer
@@ -78,43 +79,41 @@ function encodeJa(str) {
 
 const i64 = (a, dims) => new ort.Tensor("int64", BigInt64Array.from(a, (x) => BigInt(x)), dims);
 
-// 탐욕 디코딩 + KV 캐시. 첫 스텝은 캐시 없이, 이후는 직전 토큰 하나만 넣는다.
+// 탐욕 디코딩 + KV 캐시. 인코더 출력에서 교차 주의 K/V 를 한 번만 만들고(cross), 이후는 직전 토큰 하나씩만 넣는다(step).
 async function translateIds(ids) {
   const h = (await enc.run({ input_ids: i64(ids, [1, ids.length]), attention_mask: i64(ids.map(() => 1), [1, ids.length]) })).last_hidden_state;
-  let past = {};
-  for (let l = 0; l < L; l++) for (const k of ["key", "value"]) past[`past_key_values.${l}.${k}`] = new ort.Tensor("float32", new Float32Array(0), [1, 12, 0, 64]);
+  const cr = await cross.run({ encoder_hidden_states: h });
+  h.dispose?.();
+  const fixed = {};
+  const past = {};
+  for (let l = 0; l < L; l++)
+    for (const k of ["key", "value"]) {
+      fixed[`cross.${l}.${k}`] = cr[`cross.${l}.${k}`];
+      past[`past_key_values.${l}.${k}`] = new ort.Tensor("float32", new Float32Array(0), [1, 12, 0, 64]);
+    }
   const out = [BOS];
-  let first = true;
   let rep = 0;
-  let cur = [BOS];
-  for (let step = 0; step < MAX_NEW; step++) {
-    const r = await dec.run({
-      input_ids: i64(cur, [1, cur.length]),
-      encoder_hidden_states: h,
-      ...past,
-      use_cache_branch: new ort.Tensor("bool", [!first], [1]),
-    });
-    const lg = r.logits;
-    const V = lg.dims[2];
-    const d = lg.data;
+  let cur = BOS;
+  for (let n = 0; n < MAX_NEW; n++) {
+    const r = await step.run({ input_ids: i64([cur], [1, 1]), ...past, ...fixed });
+    const d = r.logits.data;
+    const V = r.logits.dims[2];
     let best = 0;
     let bv = -Infinity;
-    for (let i = (cur.length - 1) * V, j = 0; j < V; j++) {
-      const v = d[i + j];
+    for (let j = 0; j < V; j++) {
+      const v = d[j];
       if (v > bv) {
         bv = v;
         best = j;
       }
     }
     for (let l = 0; l < L; l++) for (const k of ["key", "value"]) past[`past_key_values.${l}.${k}`] = r[`present.${l}.${k}`];
-    first = false;
     if (best === EOS) break;
     rep = best === out[out.length - 1] ? rep + 1 : 0;
     if (rep >= 3) break; // 같은 토큰이 계속 반복되면(글자 없는 곳을 읽은 입력 등) 중단
     out.push(best);
-    cur = [best];
+    cur = best;
   }
-  h.dispose?.();
   return out.slice(1);
 }
 
@@ -143,7 +142,8 @@ async function loadJa() {
   const { Tokenizer } = await import(LIB + "tokenizers.min.mjs");
   trg = new Tokenizer(JSON.parse(await text(mdl + "trg_tokenizer.json")), JSON.parse(await text(mdl + "trg_tokenizer_config.json")));
   enc = await ort.InferenceSession.create(await buf(mdl + "encoder.onnx"), OPT);
-  dec = await ort.InferenceSession.create(await buf(mdl + "decoder.onnx"), OPT);
+  cross = await ort.InferenceSession.create(await buf(mdl + "cross.onnx"), OPT);
+  step = await ort.InferenceSession.create(await buf(mdl + "step.onnx"), OPT);
 }
 
 async function translateJa(t) {
