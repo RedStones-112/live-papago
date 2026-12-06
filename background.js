@@ -564,8 +564,8 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
   if (vert) {
     // 세로쓰기: 덩어리(말풍선) 하나를 통째로 잘라 읽는다 (열 순서는 오른쪽 -> 왼쪽)
     // 같은 덩어리를 여백을 달리해 두 번 읽고 더 잘 읽힌 쪽을 쓴다 (여백이 좁으면 가장자리 열이 끊기고, 넓으면 이웃 글이 섞이는 경우가 있음)
-    const ocrRect = async (r, wk = worker) => {
-      const k = Math.min(r.x1 - r.x0, r.y1 - r.y0) < 400 ? 2 : 1; // 좁은 덩어리는 2배로 키워서 읽는다
+    // 배율: Tesseract 는 글자 굵기가 40px 안팎일 때 가장 잘 읽는다. 큰 글자를 2배로 키우면 오히려 통째로 못 읽는 일이 있어 (실측) 작은 글자만 키운다
+    const ocrRect = async (r, wk = worker, k = 1) => {
       const cc = document.createElement("canvas");
       cc.width = Math.max(1, Math.round((r.x1 - r.x0) * k));
       cc.height = Math.max(1, Math.round((r.y1 - r.y0) * k));
@@ -614,13 +614,17 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
         const b = groups[i];
         const lines = await cachedBlock(c, b, async () => {
           // 좁은 여백은 윗/아랫글자가 끊기는 일이 있고 넓은 여백은 가장자리 열이 빠지는 일이 있어, 필요할 때만 두 가지로 읽고 열마다 더 잘 읽힌 쪽을 고른다
-          const first = await ocrRect(rectOf(b, 4), wk);
+          const k0 = b.med < 24 ? 2 : 1;
+          const first = await ocrRect(rectOf(b, 4), wk, k0);
           // 세로로 긴 상자(열)마다 그 높이의 70% 이상을 덮는 줄이 있고 신뢰도가 충분하면 끊기거나 빠진 열이 없다고 보고 한 번만 읽는다
           const colsOk = b.boxes.filter((q) => q.y1 - q.y0 >= 1.5 * (q.x1 - q.x0)).every((q) =>
             first.some((l) => Math.min(l.bbox.x1, q.x1) - Math.max(l.bbox.x0, q.x0) > 0.3 * (q.x1 - q.x0) && l.bbox.y1 - l.bbox.y0 >= 0.7 * (q.y1 - q.y0)));
           if (first.length && colsOk && first.every((l) => l.confidence >= 80)) return first;
-          const more = await ocrRect(rectOf(b, 28), wk);
-          return mergeColumns([...first, ...more]);
+          const more = await ocrRect(rectOf(b, 28), wk, k0);
+          // 그래도 열이 모자라면 배율을 줄여(굵은 글자) 한 번 더 읽는다
+          const cands = [...first, ...more];
+          if (k0 === 1) cands.push(...(await ocrRect(rectOf(b, 4), wk, 0.75)));
+          return mergeColumns(cands);
         });
         if (lines.length) {
           done[i] = { box: b, lines };
