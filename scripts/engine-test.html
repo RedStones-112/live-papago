@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>온디바이스 엔진 테스트</title>
+<!-- 개발용: python -m http.server 8777 --bind 127.0.0.1 로 프로젝트 루트를 서빙한 뒤 /scripts/engine-test.html 을 연다 -->
+<script>window.browser = { runtime: { getURL: (p) => "/" + p } };</script>
+<script src="/device.js"></script>
+<script>
+  window.run = async (texts, source, target) => {
+    const t0 = performance.now();
+    const r = await device.translate(texts, source, target);
+    return { r, ms: Math.round(performance.now() - t0) };
+  };
+</script>
+<p>콘솔에서 <code>await run(["Hello world"], "en", "ko")</code></p>

@@ -24,11 +24,12 @@
   <option value="ja">→ 일본어</option>
 </select>
 <select id="engine">
+  <option value="device">엔진: 폰 안에서 번역 (API 없음, 기본)</option>
   <option value="ms">엔진: Microsoft (매달 200만 자 무료)</option>
   <option value="deepl">엔진: DeepL (평생 100만 자)</option>
   <option value="local">엔진: 내 PC 모델</option>
 </select>
-<small>고른 엔진이 실패하면 Microsoft → DeepL 순서로 자동 대체합니다.</small>
+<small>폰 안에서 번역은 외부로 아무것도 보내지 않으며 실패해도 API로 넘어가지 않습니다. 그 외 엔진은 실패하면 Microsoft → DeepL 순서로 자동 대체합니다. 일본어·중국어→한국어는 영어를 거쳐 번역해서 품질이 낮을 수 있습니다.</small>
 
 <h4>Microsoft Translator (F0 무료 등급)</h4>
 <input id="msKey" type="password" placeholder="키 (KEY 1 또는 KEY 2)">

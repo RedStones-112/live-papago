@@ -111,13 +111,19 @@ async function local(texts, source, target) {
   return translations;
 }
 
-const ENGINES = { ms, deepl, local };
+// ---------- 온디바이스 (기본): 폰 안에서 번역, API/키/네트워크 불필요 (device.js) ----------
+async function onDevice(texts, source, target) {
+  return device.translate(texts, source, target);
+}
+
+const ENGINES = { device: onDevice, ms, deepl, local };
 
 async function runEngine(texts, source, target) {
   const { engine } = await browser.storage.local.get("engine");
-  const first = ENGINES[engine] ? engine : "ms";
-  // 고른 엔진 → Microsoft → DeepL 순서로 시도 (DeepL은 평생 한도라 마지막)
-  const order = [...new Set([first, "ms", "deepl"])];
+  const first = ENGINES[engine] ? engine : "device";
+  // 온디바이스는 외부로 아무것도 보내지 않는 모드라 실패해도 API로 몰래 넘어가지 않는다.
+  // 그 외 엔진은 고른 엔진 → Microsoft → DeepL 순서로 시도 (DeepL은 평생 한도라 마지막)
+  const order = first === "device" ? ["device"] : [...new Set([first, "ms", "deepl"])];
   let firstErr = null;
   for (const name of order) {
     try {
