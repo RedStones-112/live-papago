@@ -274,6 +274,88 @@ function trimNoise(t) {
     .trim();
 }
 
+// ---------- 말풍선 검출 (세로쓰기 만화): 화면 전체를 한 번에 읽으면 열이 빠지거나 끊기므로, 밝은 영역(말풍선)을 찾아 따로 읽는다 ----------
+// 밝은 픽셀의 연결 영역 중 말풍선 모양(안에 글자가 있고, 너무 크지 않음)을 후보로 고른다. 반 해상도에서 계산.
+function findBubbles(c, max = 8) {
+  const s = 0.5;
+  const w = Math.round(c.width * s);
+  const h = Math.round(c.height * s);
+  const t = document.createElement("canvas");
+  t.width = w;
+  t.height = h;
+  const tg = t.getContext("2d", { willReadFrequently: true });
+  tg.drawImage(c, 0, 0, w, h);
+  const d = tg.getImageData(0, 0, w, h).data;
+  const n = w * h;
+  const gray = new Uint8Array(n);
+  for (let i = 0; i < n; i++) gray[i] = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8;
+  const seen = new Uint8Array(n);
+  const stack = new Int32Array(n);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (gray[i] < 200 || seen[i]) continue;
+    let sp = 0;
+    stack[sp++] = i;
+    seen[i] = 1;
+    let area = 0;
+    let x0 = w;
+    let x1 = 0;
+    let y0 = h;
+    let y1 = 0;
+    while (sp) {
+      const p = stack[--sp];
+      const x = p % w;
+      const y = (p / w) | 0;
+      area++;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+      if (x > 0 && !seen[p - 1] && gray[p - 1] >= 200) (seen[p - 1] = 1), (stack[sp++] = p - 1);
+      if (x < w - 1 && !seen[p + 1] && gray[p + 1] >= 200) (seen[p + 1] = 1), (stack[sp++] = p + 1);
+      if (y > 0 && !seen[p - w] && gray[p - w] >= 200) (seen[p - w] = 1), (stack[sp++] = p - w);
+      if (y < h - 1 && !seen[p + w] && gray[p + w] >= 200) (seen[p + w] = 1), (stack[sp++] = p + w);
+    }
+    const bw = x1 - x0 + 1;
+    const bh = y1 - y0 + 1;
+    if (area < 1200 || bw < 28 || bh < 28 || bw * bh > 0.3 * n || area < 0.3 * bw * bh) continue;
+    let dark = 0; // 영역 안의 어두운 픽셀(글자) 비율
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) if (gray[y * w + x] < 110) dark++;
+    const ratio = dark / (bw * bh);
+    if (ratio < 0.03 || ratio > 0.45) continue;
+    out.push({ x0: x0 / s, y0: y0 / s, x1: (x1 + 1) / s, y1: (y1 + 1) / s, area });
+  }
+  return out.sort((a, b) => b.area - a.area).slice(0, max);
+}
+
+// 말풍선 하나씩 잘라서 읽는다 (좁으면 2배 확대). 읽은 글자가 있는 말풍선만 돌려준다.
+async function readBubbles(worker, c, minLatin) {
+  const res = [];
+  for (const b of findBubbles(c)) {
+    const pad = 6;
+    const x0 = Math.max(0, Math.floor(b.x0 - pad));
+    const y0 = Math.max(0, Math.floor(b.y0 - pad));
+    const x1 = Math.min(c.width, Math.ceil(b.x1 + pad));
+    const y1 = Math.min(c.height, Math.ceil(b.y1 + pad));
+    const k = x1 - x0 < 400 ? 2 : 1;
+    const cc = document.createElement("canvas");
+    cc.width = (x1 - x0) * k;
+    cc.height = (y1 - y0) * k;
+    cc.getContext("2d").drawImage(c, x0, y0, x1 - x0, y1 - y0, 0, 0, cc.width, cc.height);
+    const { data } = await worker.recognize(cc, {}, { blocks: true, text: false });
+    const lines = [];
+    for (const bl of data.blocks || [])
+      for (const p of bl.paragraphs || [])
+        for (const l of p.lines || []) {
+          const t = l.text.replace(/\s+/g, "");
+          if (l.confidence < 60 || t.length < 2 || cjkCount(t) < 2) continue;
+          lines.push({ text: l.text, confidence: l.confidence, bbox: { x0: x0 + l.bbox.x0 / k, y0: y0 + l.bbox.y0 / k, x1: x0 + l.bbox.x1 / k, y1: y0 + l.bbox.y1 / k } });
+        }
+    if (lines.length) res.push({ box: { x0, y0, x1, y1 }, lines });
+  }
+  return res;
+}
+
 async function translateScreen(m) {
   const bmp = await createImageBitmap(await (await fetch(m.dataUrl)).blob());
   const vert = !!m.vertical && !!OCR_LANG_VERT[m.source];
@@ -311,8 +393,17 @@ async function translateScreen(m) {
           const t = l.text.replace(/\s+/g, "");
           if (l.confidence < 70 || t.length < 2 || !/\p{L}/u.test(t)) continue;
           if (t.length < minLatin && !SCRIPT.test(t)) continue;
+          if (t.length < 3 && l.confidence < 85) continue; // 말풍선 밖의 짧은 줄은 잡음일 가능성이 큼
           cols.push(l);
         }
+    // 말풍선 단위로 따로 읽은 결과가 있으면, 그 안에 든 전체 화면 OCR 줄은 버리고 말풍선 결과를 쓴다
+    const bubbles = await readBubbles(worker, c, minLatin);
+    const inBubble = (l) => {
+      const cx = (l.bbox.x0 + l.bbox.x1) / 2;
+      const cy = (l.bbox.y0 + l.bbox.y1) / 2;
+      return bubbles.some((b) => cx >= b.box.x0 && cx <= b.box.x1 && cy >= b.box.y0 && cy <= b.box.y1);
+    };
+    cols.splice(0, cols.length, ...cols.filter((l) => !inBubble(l)));
     const root = cols.map((_, i) => i);
     const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
     for (let i = 0; i < cols.length; i++)
@@ -343,6 +434,7 @@ async function translateScreen(m) {
         ? p.bbox.y0 - q.bbox.y0
         : q.bbox.x0 - p.bbox.x0;
     for (const g of byRoot.values()) groups.push(g.sort(order));
+    for (const b of bubbles) groups.push(b.lines.sort(order));
   } else {
     // 드문 글자 모드: 줄이 낱개로 나오므로 가까운 줄끼리 직접 묶는다
     const rows = [];
@@ -389,6 +481,8 @@ async function translateScreen(m) {
     // Tesseract는 일본어/중국어 글자 사이에 공백을 넣음 → 한자/가나 사이 공백 제거
     text = trimNoise(text);
     if (cjk) text = text.replace(/(?<=[　-ヿ一-鿿가-힣＀-￯])\s+(?=[　-ヿ一-鿿가-힣＀-￯])/g, "");
+    // 일본어/중국어 글 가장자리에 붙은 짧은 영문 잡음(JNN, tr 등) 제거
+    if (cjk && m.source !== "en") text = text.replace(/^[A-Za-z0-9]{1,4}(?=[぀-ヿ一-鿿])/, "").replace(/(?<=[぀-ヿ一-鿿…？！])[A-Za-z0-9]{1,4}$/, "");
     if (text.replace(/[^\p{L}\p{N}]/gu, "").length < 2) continue;
     if (m.target === "ko" && /[가-힣]/.test(text) && !/[A-Za-z぀-ヿ一-鿿]/.test(text)) continue;
     paras.push({ lines, text });
