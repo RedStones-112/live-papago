@@ -425,8 +425,8 @@ async function cachedBlock(c, b, compute) {
 // 반환: [{box, lines:[{text,confidence,bbox}]}] (읽은 글자가 있는 덩어리만). 검출기를 못 쓰면 예외 -> 호출한 쪽이 전체 화면 OCR 로 대체
 const SCRIPT_RE = /[぀-ヿ一-鿿가-힣]/;
 // 글자 상자 검출 (캡처 해상도 좌표). 폰에서 모델이 안 돌면 예외
-async function detectBoxes(c) {
-  const r = Math.min(1, 1920 / Math.max(c.width, c.height)); // 폰 화면은 세로로 길어서 1280 으로 줄이면 작은 글자(うーん 등)를 놓침
+async function detectBoxes(c, limit = 1920) {
+  const r = Math.min(1, limit / Math.max(c.width, c.height)); // 폰 화면은 세로로 길어서 1280 으로 줄이면 작은 글자(うーん 등)를 놓침
   const w = Math.max(32, Math.round((c.width * r) / 32) * 32);
   const h = Math.max(32, Math.round((c.height * r) / 32) * 32);
   const t = document.createElement("canvas");
@@ -437,7 +437,7 @@ async function detectBoxes(c) {
   const raw = await direct.detect(tg.getImageData(0, 0, w, h).data.buffer, w, h);
   const sx = c.width / w;
   const sy = c.height / h;
-  return raw.map((b) => ({ x0: b.x0 * sx, y0: b.y0 * sy, x1: b.x1 * sx, y1: b.y1 * sy })).filter((b) => Math.min(b.x1 - b.x0, b.y1 - b.y0) >= 8);
+  return raw.map((b) => ({ x0: b.x0 * sx, y0: b.y0 * sy, x1: b.x1 * sx, y1: b.y1 * sy, score: b.score })).filter((b) => Math.min(b.x1 - b.x0, b.y1 - b.y0) >= 8);
 }
 
 // 글자 상자 모양으로 세로쓰기인지 판단: 세로로 긴 상자(열)의 면적이 가로로 긴 상자(줄)보다 크면 세로쓰기. 판단할 상자가 적으면 null
@@ -525,6 +525,8 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
         }
       }
   }
+  // 점수가 낮고 작은 단독 상자는 그림 무늬일 가능성이 커서 읽지 않는다 (읽어도 잡음이 되고 시간만 든다)
+  groups = groups.filter((g) => !(g.boxes.length === 1 && (g.boxes[0].score ?? 1) < 0.5 && th(g.boxes[0]) < 20));
   groups = groups.sort((a, b) => (b.x1 - b.x0) * (b.y1 - b.y0) - (a.x1 - a.x0) * (a.y1 - a.y0)).slice(0, 24);
   const res = [];
   const keep = (l, tx) => {
@@ -582,6 +584,10 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
         // 좁은 여백으로 먼저 읽고, 신뢰도가 낮은 줄이 있거나 못 읽었으면 여백을 넓혀 다시 읽어 합친다.
         // 좁은 여백은 윗/아랫글자가 끊기는 일이 있고 넓은 여백은 가장자리 열이 빠지는 일이 있어, 두 가지로 읽고 열마다 더 잘 읽힌 쪽을 고른다
         const first = await ocrRect(rectOf(b, 4));
+        // 세로로 긴 상자(열)마다 그 높이의 70% 이상을 덮는 줄이 있고 신뢰도가 충분하면 끊기거나 빠진 열이 없다고 보고 한 번만 읽는다
+        const colsOk = b.boxes.filter((q) => q.y1 - q.y0 >= 1.5 * (q.x1 - q.x0)).every((q) =>
+          first.some((l) => Math.min(l.bbox.x1, q.x1) - Math.max(l.bbox.x0, q.x0) > 0.3 * (q.x1 - q.x0) && l.bbox.y1 - l.bbox.y0 >= 0.7 * (q.y1 - q.y0)));
+        if (first.length && colsOk && first.every((l) => l.confidence >= 80)) return first;
         const more = await ocrRect(rectOf(b, 28));
         return mergeColumns([...first, ...more]);
       });
@@ -659,7 +665,7 @@ async function translateScreen(m) {
   // 글자 상자를 먼저 찾는다. 일본어/중국어는 상자 모양으로 가로/세로쓰기를 스스로 판단한다 (방향 버튼을 잘못 두어도 번역되게)
   let textBoxes = null;
   try {
-    textBoxes = await detectBoxes(c);
+    textBoxes = await detectBoxes(c, m.live ? 1280 : 1920); // 자동(⏱) 모드는 낮은 해상도로 빠르게, 수동 📷 는 작은 글자까지
   } catch (e) {
     console.warn("[Live Translate] 글자 검출기를 못 써서 전체 화면 OCR로 대체:", e);
   }
@@ -833,7 +839,26 @@ async function usage() {
   return { used: d.character_count, limit: d.character_limit };
 }
 
+// 첫 번역 전에 모델(OCR/검출기/번역기)을 미리 올려 둔다. 3분 안에 이미 했으면 건너뜀 (direct.js 가 3분 유휴 시 내려서 메모리를 돌려줌)
+let warmAt = 0;
+async function prewarm(m) {
+  if (Date.now() - warmAt < 150000 || !OCR_LANG_VERT[m.source]) return;
+  warmAt = Date.now();
+  try {
+    await ocrWorker((m.vertical ? OCR_LANG_VERT[m.source] : OCR_LANG[m.source]) || "eng");
+    await direct.detect(new Uint8ClampedArray(64 * 64 * 4).buffer, 64, 64);
+    await direct.translate([m.source === "ja" ? "こんにちは。" : "你好。"], m.source, m.target);
+  } catch (e) {
+    warmAt = 0;
+    console.warn("[Live Translate] 미리 올리기 실패:", e);
+  }
+}
+
 browser.runtime.onMessage.addListener((m, sender) => {
+  if (m.type === "prewarm") {
+    prewarm(m);
+    return;
+  }
   const fail = (e) => ({ ok: false, error: String((e && e.message) || e) });
   if (m.type === "translate")
     return translate(m.texts, m.source, m.target).then((r) => ({ ok: true, r }), fail);

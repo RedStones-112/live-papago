@@ -167,7 +167,12 @@
     if (fab || window !== window.top) return;
     fab = document.createElement("div");
     fab.style.cssText = "position:fixed;right:0;bottom:90px;z-index:2147483647;display:flex;flex-direction:column;align-items:flex-end;";
-    fab.addEventListener("pointerenter", () => fab.querySelectorAll("button").forEach((b) => (b.style.opacity = "1")));
+    const warm = () => browser.runtime.sendMessage({ type: "prewarm", source: cfg.source, target: cfg.target, vertical: cfg.vertical }).catch(() => {});
+    warm(); // 버튼이 뜨는 즉시 모델을 미리 올림 (첫 번역 대기 시간 제거)
+    fab.addEventListener("pointerenter", () => {
+      warm();
+      fab.querySelectorAll("button").forEach((b) => (b.style.opacity = "1"));
+    });
     fab.addEventListener("pointerleave", () => fab.querySelectorAll("button").forEach((b) => (b.style.opacity = ".6")));
     btnText = document.createElement("button");
     btnScr = document.createElement("button");
