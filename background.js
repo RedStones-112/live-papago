@@ -418,10 +418,8 @@ async function cachedBlock(c, b, compute) {
 // 흐름: 검출기가 글자 상자(줄/열 단위)를 찾음 -> 가까운 상자끼리 한 덩어리로 묶음 -> 덩어리마다 잘라서 Tesseract 로 읽음
 // 반환: [{box, lines:[{text,confidence,bbox}]}] (읽은 글자가 있는 덩어리만). 검출기를 못 쓰면 예외 -> 호출한 쪽이 전체 화면 OCR 로 대체
 const SCRIPT_RE = /[぀-ヿ一-鿿가-힣]/;
-async function detectBlocks(worker, c, m, vert, onBlock) {
-  const ctxKey = `${m.source}|${vert ? "v" : "h"}|${c.width}x${c.height}`;
-  if (blockCache.key !== ctxKey) blockCache = { key: ctxKey, items: [] }; // 언어/방향/화면 크기가 바뀌면 비움
-  const minLatin = m.source === "en" ? 2 : 4;
+// 글자 상자 검출 (캡처 해상도 좌표). 폰에서 모델이 안 돌면 예외
+async function detectBoxes(c) {
   const r = Math.min(1, 1280 / Math.max(c.width, c.height));
   const w = Math.max(32, Math.round((c.width * r) / 32) * 32);
   const h = Math.max(32, Math.round((c.height * r) / 32) * 32);
@@ -433,9 +431,29 @@ async function detectBlocks(worker, c, m, vert, onBlock) {
   const raw = await direct.detect(tg.getImageData(0, 0, w, h).data.buffer, w, h);
   const sx = c.width / w;
   const sy = c.height / h;
-  const boxes = raw
-    .map((b) => ({ x0: b.x0 * sx, y0: b.y0 * sy, x1: b.x1 * sx, y1: b.y1 * sy }))
-    .filter((b) => Math.min(b.x1 - b.x0, b.y1 - b.y0) >= 8);
+  return raw.map((b) => ({ x0: b.x0 * sx, y0: b.y0 * sy, x1: b.x1 * sx, y1: b.y1 * sy })).filter((b) => Math.min(b.x1 - b.x0, b.y1 - b.y0) >= 8);
+}
+
+// 글자 상자 모양으로 세로쓰기인지 판단: 세로로 긴 상자(열)의 면적이 가로로 긴 상자(줄)보다 크면 세로쓰기. 판단할 상자가 적으면 null
+function guessVertical(boxes) {
+  let v = 0;
+  let hz = 0;
+  let n = 0;
+  for (const b of boxes) {
+    const w = b.x1 - b.x0;
+    const h = b.y1 - b.y0;
+    if (Math.min(w, h) < 12 || Math.max(w, h) < 40) continue;
+    n++;
+    if (h >= 1.5 * w) v += w * h;
+    else if (w >= 1.5 * h) hz += w * h;
+  }
+  return n >= 2 && v + hz > 0 ? v > hz : null;
+}
+
+async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
+  const ctxKey = `${m.source}|${vert ? "v" : "h"}|${c.width}x${c.height}`;
+  if (blockCache.key !== ctxKey) blockCache = { key: ctxKey, items: [] }; // 언어/방향/화면 크기가 바뀌면 비움
+  const minLatin = m.source === "en" ? 2 : 4;
   const th = (b) => Math.min(b.x1 - b.x0, b.y1 - b.y0); // 글자 굵기(줄 높이 또는 열 너비)
   const root = boxes.map((_, i) => i);
   const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
@@ -575,7 +593,7 @@ async function detectBlocks(worker, c, m, vert, onBlock) {
 
 async function translateScreen(m) {
   const bmp = await createImageBitmap(await (await fetch(m.dataUrl)).blob());
-  const vert = !!m.vertical && !!OCR_LANG_VERT[m.source];
+  let vert = !!m.vertical && !!OCR_LANG_VERT[m.source]; // 사용자가 고른 방향 (검출기가 있으면 자동 판단이 우선)
   const tkey = `${m.source}>${m.target}|${vert ? "v" : "h"}|${bmp.width}x${bmp.height}`;
   const tpx = m.live ? thumb(bmp) : null;
   if (m.live && m.skipIfSame && lastThumb && lastThumb.key === tkey && sameScreen(lastThumb.px, tpx)) {
@@ -592,17 +610,30 @@ async function translateScreen(m) {
   g.drawImage(bmp, 0, 0, c.width, c.height);
   bmp.close();
 
-  const worker = await ocrWorker((vert ? OCR_LANG_VERT[m.source] : OCR_LANG[m.source]) || "eng");
-  // 1순위: 글자 검출기로 덩어리를 찾아 읽기. 검출기를 못 쓰면(모델 없음/폰에서 실패) 예전 방식(전체 화면 OCR)으로 대체
-  let blocks = null;
+  // 글자 상자를 먼저 찾는다. 일본어/중국어는 상자 모양으로 가로/세로쓰기를 스스로 판단한다 (방향 버튼을 잘못 두어도 번역되게)
+  let textBoxes = null;
   try {
-    // 덩어리를 읽는 대로 번역을 미리 시작 (번역은 다른 워커에서 돌아서 다음 덩어리 OCR 과 겹침). 결과는 번역 캐시로 합쳐진다.
-    blocks = await detectBlocks(worker, c, m, vert, (lines) => {
-      const t = cleanPara(lines, m, vert);
-      if (t) translate([t], m.source, m.target).catch(() => {});
-    });
+    textBoxes = await detectBoxes(c);
   } catch (e) {
     console.warn("[Live Translate] 글자 검출기를 못 써서 전체 화면 OCR로 대체:", e);
+  }
+  if (textBoxes && OCR_LANG_VERT[m.source]) {
+    const g = guessVertical(textBoxes);
+    if (g !== null) vert = g;
+  }
+  const worker = await ocrWorker((vert ? OCR_LANG_VERT[m.source] : OCR_LANG[m.source]) || "eng");
+  // 1순위: 찾은 상자를 덩어리로 묶어 읽기. 검출기를 못 쓰면(모델 없음/폰에서 실패) 예전 방식(전체 화면 OCR)으로 대체
+  let blocks = null;
+  if (textBoxes) {
+    try {
+      // 덩어리를 읽는 대로 번역을 미리 시작 (번역은 다른 워커에서 돌아서 다음 덩어리 OCR 과 겹침). 결과는 번역 캐시로 합쳐진다.
+      blocks = await detectBlocks(worker, c, m, vert, (lines) => {
+        const t = cleanPara(lines, m, vert);
+        if (t) translate([t], m.source, m.target).catch(() => {});
+      }, textBoxes);
+    } catch (e) {
+      console.warn("[Live Translate] 덩어리 읽기 실패, 전체 화면 OCR로 대체:", e);
+    }
   }
   const data = blocks ? { blocks: [] } : (await worker.recognize(c, {}, { blocks: true, text: false })).data;
 

@@ -85,6 +85,7 @@ async function translateIds(ids) {
   for (let l = 0; l < L; l++) for (const k of ["key", "value"]) past[`past_key_values.${l}.${k}`] = new ort.Tensor("float32", new Float32Array(0), [1, 12, 0, 64]);
   const out = [BOS];
   let first = true;
+  let rep = 0;
   let cur = [BOS];
   for (let step = 0; step < MAX_NEW; step++) {
     const r = await dec.run({
@@ -108,6 +109,8 @@ async function translateIds(ids) {
     for (let l = 0; l < L; l++) for (const k of ["key", "value"]) past[`past_key_values.${l}.${k}`] = r[`present.${l}.${k}`];
     first = false;
     if (best === EOS) break;
+    rep = best === out[out.length - 1] ? rep + 1 : 0;
+    if (rep >= 3) break; // 같은 토큰이 계속 반복되면(글자 없는 곳을 읽은 입력 등) 중단
     out.push(best);
     cur = [best];
   }
