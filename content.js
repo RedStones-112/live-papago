@@ -134,6 +134,7 @@
   let btnLive = null;
   let liveOn = false; // ⏱ 3초마다 자동 화면 번역 (온디바이스 전용이라 횟수 제한 없음)
   let liveTimer = null;
+  let liveHasResult = false; // 이번 자동 모드에서 한 번이라도 결과를 받았는지 (변화 없음 건너뛰기 조건)
   const LIVE_MS = 3000;
 
   // 오른쪽 가장자리에 붙는 작은 아이콘 버튼 (화면을 최대한 덜 가리도록)
@@ -245,6 +246,7 @@
     if (liveOn) return clearOverlay();
     if (busy) return;
     liveOn = true;
+    liveHasResult = false;
     screenMode = true; // 텍스트 번역 정지 (번역된 글자를 또 번역하지 않도록)
     pageOn = false;
     sync();
@@ -253,13 +255,14 @@
 
   async function liveTick() {
     if (!liveOn) return;
+    if (document.hidden) return (liveTimer = setTimeout(liveTick, LIVE_MS)); // 안 보이는 탭에선 쉼
     busy = true;
     try {
       // 이전 번역 박스를 숨기고 캡처 (번역된 글자를 다시 인식하지 않도록)
       if (overlay) overlay.style.visibility = "hidden";
       fab.style.visibility = "hidden";
       await nextFrame();
-      const shot = await browser.runtime.sendMessage({ type: "shot" });
+      const shot = await browser.runtime.sendMessage({ type: "shot", live: true });
       fab.style.visibility = "";
       if (overlay) overlay.style.visibility = "";
       if (!liveOn) return;
@@ -271,10 +274,15 @@
         cssH: innerHeight,
         source: cfg.source,
         target: cfg.target,
+        live: true,
+        skipIfSame: liveHasResult,
       });
       if (!liveOn) return;
       if (!res || !res.ok) throw res;
-      if (res.boxes.length) drawOverlay(res.boxes);
+      liveHasResult = true;
+      if (res.unchanged) {
+        // 화면이 그대로면 기존 번역을 유지
+      } else if (res.boxes.length) drawOverlay(res.boxes);
       else if (overlay) {
         overlay.remove();
         overlay = null;

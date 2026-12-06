@@ -144,6 +144,7 @@ async function translate(texts, source, target) {
     const out = await runEngine(todo, source, target);
     bump({ textCalls: 1, textChars: todo.reduce((s, t) => s + t.length, 0) });
     todo.forEach((t, i) => cache.set(k(t), out[i]));
+    while (cache.size > 3000) cache.delete(cache.keys().next().value); // 오래 돌려도 메모리가 늘지 않게
   }
   return clean.map((t) => cache.get(k(t)) || "");
 }
@@ -168,8 +169,9 @@ async function ocrWorker(lang) {
   return worker;
 }
 
-async function shot(sender) {
-  const o = { format: "png" };
+async function shot(sender, live) {
+  // 자동 모드는 PNG 인코딩(느림) 대신 JPEG로 캡처
+  const o = live ? { format: "jpeg", quality: 90 } : { format: "png" };
   try {
     return await browser.tabs.captureVisibleTab(sender.tab.windowId, o);
   } catch (e) {
@@ -177,14 +179,45 @@ async function shot(sender) {
   }
 }
 
+// 화면이 거의 안 바뀌었는지 보는 작은 썸네일 (바뀐 게 없으면 OCR/번역을 통째로 건너뜀)
+let lastThumb = null; // {key, px}
+function thumb(bmp) {
+  const w = 160;
+  const h = Math.max(1, Math.round((bmp.height * w) / bmp.width));
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.drawImage(bmp, 0, 0, w, h);
+  const d = g.getImageData(0, 0, w, h).data;
+  const px = new Uint8Array(w * h);
+  for (let i = 0; i < px.length; i++) px[i] = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8;
+  return px;
+}
+function sameScreen(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 20 && ++diff > 6) return false;
+  return true;
+}
+
 async function translateScreen(m) {
   const bmp = await createImageBitmap(await (await fetch(m.dataUrl)).blob());
-  const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
+  const tkey = `${m.source}>${m.target}|${bmp.width}x${bmp.height}`;
+  const tpx = m.live ? thumb(bmp) : null;
+  if (m.live && m.skipIfSame && lastThumb && lastThumb.key === tkey && sameScreen(lastThumb.px, tpx)) {
+    bmp.close();
+    return null; // 변화 없음
+  }
+  lastThumb = null;
+  // 자동 모드는 OCR 해상도를 낮춰 속도 우선 (OCR 시간은 픽셀 수에 비례)
+  const k = Math.min(1, (m.live ? 1800 : 2400) / Math.max(bmp.width, bmp.height));
   const c = document.createElement("canvas");
   c.width = Math.max(1, Math.round(bmp.width * k));
   c.height = Math.max(1, Math.round(bmp.height * k));
   const g = c.getContext("2d", { willReadFrequently: true });
   g.drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close();
 
   const worker = await ocrWorker(OCR_LANG[m.source] || "eng");
   const { data } = await worker.recognize(c, {}, { blocks: true, text: false });
@@ -216,7 +249,10 @@ async function translateScreen(m) {
     if (m.target === "ko" && /[가-힣]/.test(text) && !/[A-Za-z぀-ヿ一-鿿]/.test(text)) continue;
     paras.push({ lines, text });
   }
-  if (!paras.length) return [];
+  if (!paras.length) {
+    if (m.live) lastThumb = { key: tkey, px: tpx };
+    return [];
+  }
 
   const tr = await translate(paras.map((p) => p.text), m.source, m.target);
   bump({ imgCalls: 1 });
@@ -251,6 +287,7 @@ async function translateScreen(m) {
       fg: lum > 140 ? "#111" : "#fff",
     });
   });
+  if (m.live) lastThumb = { key: tkey, px: tpx };
   return boxes;
 }
 
@@ -264,8 +301,8 @@ browser.runtime.onMessage.addListener((m, sender) => {
   if (m.type === "translate")
     return translate(m.texts, m.source, m.target).then((r) => ({ ok: true, r }), fail);
   if (m.type === "shot")
-    return shot(sender).then((dataUrl) => ({ ok: true, dataUrl }), fail);
+    return shot(sender, m.live).then((dataUrl) => ({ ok: true, dataUrl }), fail);
   if (m.type === "screen")
-    return translateScreen(m).then((boxes) => ({ ok: true, boxes }), fail);
+    return translateScreen(m).then((boxes) => ({ ok: true, unchanged: boxes === null, boxes: boxes || [] }), fail);
   if (m.type === "usage") return usage().then((r) => ({ ok: true, ...r }), fail);
 });
