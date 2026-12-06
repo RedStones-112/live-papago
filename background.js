@@ -142,7 +142,6 @@ async function runEngine(texts, source, target) {
 }
 
 async function translate(texts, source, target) {
-  if (source === "ja-vert") source = "ja";
   const k = (t) => `${target}|${t}`;
   const clean = texts.map((t) => t.replace(/\s+/g, " ").trim());
   const todo = [...new Set(clean.filter((t) => t && !cache.has(k(t))))];
@@ -156,8 +155,9 @@ async function translate(texts, source, target) {
 }
 
 // ---------- 화면 번역: 캡처 -> OCR(Tesseract, 확장 안에서 무료) -> 텍스트 번역 -> 박스 목록 ----------
-// ja-vert: 세로쓰기 일본어(만화 말풍선). 번역은 일본어(ja) 모델을 그대로 씀
-const OCR_LANG = { en: "eng", ja: "jpn+eng", "ja-vert": "jpn_vert", "zh-CN": "chi_sim+eng", ko: "kor+eng" };
+// 가로쓰기 / 세로쓰기(만화 말풍선 등) OCR 언어. 영어는 세로쓰기 데이터가 없어 가로로 처리
+const OCR_LANG = { en: "eng", ja: "jpn+eng", "zh-CN": "chi_sim+eng", ko: "kor+eng" };
+const OCR_LANG_VERT = { ja: "jpn_vert", "zh-CN": "chi_sim_vert", ko: "kor_vert" };
 let ocr = null; // {lang, worker}
 
 async function ocrWorker(lang) {
@@ -172,9 +172,8 @@ async function ocrWorker(lang) {
     workerBlobURL: false,
     cacheMethod: "none", // 언어 파일이 확장 안에 있으니 IndexedDB 캐시 불필요
   });
-  // 세로쓰기는 글이 흩어져 있는 화면용 "드문 글자(OSD 포함)" 모드가 훨씬 정확함
-  // 일본어(만화·이미지)는 기본 모드가 그림 속 글자를 거의 못 찾음 -> "드문 글자" 모드
-  if (lang === "jpn_vert" || lang === "jpn+eng") await worker.setParameters({ tessedit_pageseg_mode: "12" });
+  // 이미지/만화는 기본 모드가 그림 속 글자를 거의 못 찾음 -> 흩어진 글자를 찾는 "드문 글자(OSD 포함)" 모드
+  await worker.setParameters({ tessedit_pageseg_mode: "12" });
   ocr = { lang, worker };
   return worker;
 }
@@ -213,7 +212,8 @@ function sameScreen(a, b) {
 
 async function translateScreen(m) {
   const bmp = await createImageBitmap(await (await fetch(m.dataUrl)).blob());
-  const tkey = `${m.source}>${m.target}|${bmp.width}x${bmp.height}`;
+  const vert = !!m.vertical && !!OCR_LANG_VERT[m.source];
+  const tkey = `${m.source}>${m.target}|${vert ? "v" : "h"}|${bmp.width}x${bmp.height}`;
   const tpx = m.live ? thumb(bmp) : null;
   if (m.live && m.skipIfSame && lastThumb && lastThumb.key === tkey && sameScreen(lastThumb.px, tpx)) {
     bmp.close();
@@ -229,14 +229,14 @@ async function translateScreen(m) {
   g.drawImage(bmp, 0, 0, c.width, c.height);
   bmp.close();
 
-  const worker = await ocrWorker(OCR_LANG[m.source] || "eng");
+  const worker = await ocrWorker((vert ? OCR_LANG_VERT[m.source] : OCR_LANG[m.source]) || "eng");
   const { data } = await worker.recognize(c, {}, { blocks: true, text: false });
 
   // 문단 단위로 묶어 번역 (줄 단위보다 문맥이 살아서 번역 품질이 좋음)
   // Tesseract가 떨어진 글 덩어리를 한 문단으로 합칠 때가 있어서,
   // 줄 간격이 크거나 글자 크기가 확 바뀌면 새 문단으로 나눈다.
-  const vert = m.source === "ja-vert";
-  const sparse = m.source === "ja"; // 드문 글자 모드: 줄이 낱개로 나오므로 가까운 줄끼리 직접 묶는다
+  const SCRIPT = /[぀-ヿ一-鿿가-힣]/; // 가나/한자/한글
+  const minLatin = m.source === "en" ? 2 : 4; // 그림 속 얼룩이 짧은 영문으로 읽힌 잡음 제거
   const groups = [];
   if (vert) {
     // 세로쓰기: 한 줄이 세로 열. 옆으로 붙어 있고 세로 범위가 겹치는 열들을 한 말풍선으로 묶고 오른쪽->왼쪽 순서로 읽는다.
@@ -246,6 +246,7 @@ async function translateScreen(m) {
         for (const l of p.lines || []) {
           const t = l.text.replace(/\s+/g, "");
           if (l.confidence < 70 || t.length < 2 || !/\p{L}/u.test(t)) continue;
+          if (t.length < minLatin && !SCRIPT.test(t)) continue;
           cols.push(l);
         }
     const root = cols.map((_, i) => i);
@@ -278,14 +279,15 @@ async function translateScreen(m) {
         ? p.bbox.y0 - q.bbox.y0
         : q.bbox.x0 - p.bbox.x0;
     for (const g of byRoot.values()) groups.push(g.sort(order));
-  } else if (sparse) {
+  } else {
+    // 드문 글자 모드: 줄이 낱개로 나오므로 가까운 줄끼리 직접 묶는다
     const rows = [];
     for (const b of data.blocks || [])
       for (const p of b.paragraphs || [])
         for (const l of p.lines || []) {
           const t = l.text.replace(/\s+/g, "");
           if (l.confidence < 60 || t.length < 2 || !/\p{L}/u.test(t)) continue;
-          if (t.length < 4 && !/[぀-ヿ一-鿿]/.test(t)) continue; // 그림 속 얼룩이 짧은 영문으로 읽힌 잡음
+          if (t.length < minLatin && !SCRIPT.test(t)) continue;
           rows.push(l);
         }
     const root = rows.map((_, i) => i);
@@ -308,26 +310,14 @@ async function translateScreen(m) {
       byRoot.get(r).push(l);
     });
     for (const g of byRoot.values()) groups.push(g.sort((p, q) => p.bbox.y0 - q.bbox.y0));
-  } else
-  for (const b of data.blocks || [])
-    for (const p of b.paragraphs || []) {
-      let cur = null;
-      for (const l of p.lines || []) {
-        if (l.confidence < 50 || !/\p{L}/u.test(l.text)) continue;
-        const h = l.bbox.y1 - l.bbox.y0;
-        const prev = cur && cur[cur.length - 1];
-        const ph = prev && prev.bbox.y1 - prev.bbox.y0;
-        if (!prev || l.bbox.y0 - prev.bbox.y1 > 0.8 * ph || Math.abs(h - ph) > 0.35 * ph) groups.push((cur = []));
-        cur.push(l);
-      }
-    }
+  }
   // 공백 없는 언어(일본어/중국어)는 줄을 붙여서, 나머지는 띄어서 합침
-  const cjk = /^(ja|zh)/.test(m.source);
+  const cjk = /^(ja|zh)/.test(m.source) || vert;
   const paras = [];
   for (const lines of groups) {
     let text = lines.map((l) => l.text.trim()).join(cjk ? "" : " ");
     // Tesseract는 일본어/중국어 글자 사이에 공백을 넣음 → 한자/가나 사이 공백 제거
-    if (cjk) text = text.replace(/(?<=[　-ヿ一-鿿＀-￯])\s+(?=[　-ヿ一-鿿＀-￯])/g, "");
+    if (cjk) text = text.replace(/(?<=[　-ヿ一-鿿가-힣＀-￯])\s+(?=[　-ヿ一-鿿가-힣＀-￯])/g, "");
     if (text.replace(/[^\p{L}\p{N}]/gu, "").length < 2) continue;
     if (m.target === "ko" && /[가-힣]/.test(text) && !/[A-Za-z぀-ヿ一-鿿]/.test(text)) continue;
     paras.push({ lines, text });

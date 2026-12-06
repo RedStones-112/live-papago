@@ -1,7 +1,7 @@
 (() => {
   const SKIP = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "CODE", "PRE", "TEXTAREA", "INPUT", "SELECT", "SVG"]);
   const MAX_CHARS = 2500; // 한 번 요청당 글자 수
-  let cfg = { auto: false, source: "en", target: "ko" };
+  let cfg = { auto: false, source: "en", target: "ko", vertical: false };
   let pageOn = false; // 버튼으로 켠 "이 페이지만" 번역
   let lastActive = false;
   let lastLang = "";
@@ -143,6 +143,7 @@
   let btnScr = null;
   let busy = false;
   let btnLive = null;
+  let btnVert = null; // ↔/↕ 글 방향(가로쓰기/세로쓰기) 전환: 화면 번역(OCR)에 적용
   let liveOn = false; // ⏱ 3초마다 자동 화면 번역 (온디바이스 전용이라 횟수 제한 없음)
   let liveTimer = null;
   let liveHasResult = false; // 이번 자동 모드에서 한 번이라도 결과를 받았는지 (변화 없음 건너뛰기 조건)
@@ -168,6 +169,9 @@
     btnLive = document.createElement("button");
     btnLive.style.cssText = BTN;
     btnLive.addEventListener("click", toggleLive);
+    btnVert = document.createElement("button");
+    btnVert.style.cssText = BTN;
+    btnVert.addEventListener("click", () => browser.storage.local.set({ vertical: !cfg.vertical }));
     btnText.addEventListener("click", () => {
       if (cfg.auto) return;
       if (screenMode) return flash(btnText, "먼저 번역 지우기를 눌러 주세요");
@@ -175,7 +179,7 @@
       sync();
     });
     btnScr.addEventListener("click", onScreenBtn);
-    fab.append(btnText, btnScr, btnLive);
+    fab.append(btnText, btnScr, btnLive, btnVert);
     document.documentElement.appendChild(fab);
     updateFab();
   }
@@ -193,6 +197,10 @@
       : "이 페이지 번역";
     btnScr.textContent = overlay ? "🧹" : "📷";
     btnScr.title = overlay ? "번역 지우기" : "화면 번역";
+    btnVert.textContent = cfg.vertical ? "↕" : "↔";
+    btnVert.title = cfg.vertical
+      ? "글 방향: 세로쓰기 (누르면 가로쓰기) — 일본어/중국어/한국어만 적용"
+      : "글 방향: 가로쓰기 (누르면 세로쓰기)";
     btnLive.textContent = liveOn ? "⏹" : "⏱";
     btnLive.title = liveOn ? "자동 화면 번역 끄기" : "3초마다 자동 화면 번역 (폰 안에서 번역할 때만 권장)";
   }
@@ -254,6 +262,7 @@
       cssH: innerHeight,
       source: cfg.source,
       target: cfg.target,
+      vertical: cfg.vertical,
     });
     busy = false;
     if (!res || !res.ok) return fail(res);
@@ -299,6 +308,7 @@
         source: cfg.source,
         target: cfg.target,
         live: true,
+        vertical: cfg.vertical,
         skipIfSame: liveHasResult,
       });
       if (!liveOn) return;
@@ -360,8 +370,8 @@
 
   // ---------- 설정 ----------
   const load = () =>
-    browser.storage.local.get(["auto", "source", "target"]).then((s) => {
-      cfg = { auto: !!s.auto, source: s.source || "en", target: s.target || "ko" };
+    browser.storage.local.get(["auto", "source", "target", "vertical"]).then((s) => {
+      cfg = { auto: !!s.auto, source: s.source || "en", target: s.target || "ko", vertical: !!s.vertical };
       sync();
     });
   makeFab();
