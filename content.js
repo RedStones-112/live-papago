@@ -131,6 +131,10 @@
   let btnText = null;
   let btnScr = null;
   let busy = false;
+  let btnLive = null;
+  let liveOn = false; // ⏱ 3초마다 자동 화면 번역 (온디바이스 전용이라 횟수 제한 없음)
+  let liveTimer = null;
+  const LIVE_MS = 3000;
 
   // 오른쪽 가장자리에 붙는 작은 아이콘 버튼 (화면을 최대한 덜 가리도록)
   const BTN =
@@ -149,6 +153,9 @@
     btnScr = document.createElement("button");
     btnText.style.cssText = BTN;
     btnScr.style.cssText = BTN;
+    btnLive = document.createElement("button");
+    btnLive.style.cssText = BTN;
+    btnLive.addEventListener("click", toggleLive);
     btnText.addEventListener("click", () => {
       if (cfg.auto) return;
       if (screenMode) return flash(btnText, "먼저 번역 지우기를 눌러 주세요");
@@ -156,7 +163,7 @@
       sync();
     });
     btnScr.addEventListener("click", onScreenBtn);
-    fab.append(btnText, btnScr);
+    fab.append(btnText, btnScr, btnLive);
     document.documentElement.appendChild(fab);
     updateFab();
   }
@@ -174,6 +181,8 @@
       : "이 페이지 번역";
     btnScr.textContent = overlay ? "🧹" : "📷";
     btnScr.title = overlay ? "번역 지우기" : "화면 번역";
+    btnLive.textContent = liveOn ? "⏹" : "⏱";
+    btnLive.title = liveOn ? "자동 화면 번역 끄기" : "3초마다 자동 화면 번역 (폰 안에서 번역할 때만 권장)";
   }
 
   function flash(btn, msg) {
@@ -183,12 +192,16 @@
   }
 
   function clearOverlay() {
+    liveOn = false;
+    clearTimeout(liveTimer);
     if (overlay) overlay.remove();
     overlay = null;
     screenMode = false;
     sync(); // 자동 번역이 켜져 있으면 여기서 다시 재개됨
   }
-  window.addEventListener("resize", clearOverlay);
+  window.addEventListener("resize", () => {
+    if (!liveOn) clearOverlay(); // 자동 모드는 다음 주기에 다시 그리므로 유지
+  });
 
   const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 80)));
 
@@ -227,6 +240,56 @@
     drawOverlay(res.boxes);
   }
 
+  // ---------- ⏱ 자동 화면 번역: 이전 번역이 끝난 뒤 3초 후 다시 캡처 -> 번역 ----------
+  async function toggleLive() {
+    if (liveOn) return clearOverlay();
+    if (busy) return;
+    liveOn = true;
+    screenMode = true; // 텍스트 번역 정지 (번역된 글자를 또 번역하지 않도록)
+    pageOn = false;
+    sync();
+    liveTick();
+  }
+
+  async function liveTick() {
+    if (!liveOn) return;
+    busy = true;
+    try {
+      // 이전 번역 박스를 숨기고 캡처 (번역된 글자를 다시 인식하지 않도록)
+      if (overlay) overlay.style.visibility = "hidden";
+      fab.style.visibility = "hidden";
+      await nextFrame();
+      const shot = await browser.runtime.sendMessage({ type: "shot" });
+      fab.style.visibility = "";
+      if (overlay) overlay.style.visibility = "";
+      if (!liveOn) return;
+      if (!shot || !shot.ok) throw shot;
+      const res = await browser.runtime.sendMessage({
+        type: "screen",
+        dataUrl: shot.dataUrl,
+        cssW: innerWidth,
+        cssH: innerHeight,
+        source: cfg.source,
+        target: cfg.target,
+      });
+      if (!liveOn) return;
+      if (!res || !res.ok) throw res;
+      if (res.boxes.length) drawOverlay(res.boxes);
+      else if (overlay) {
+        overlay.remove();
+        overlay = null;
+      }
+      updateFab();
+    } catch (e) {
+      fab.style.visibility = "";
+      busy = false;
+      clearOverlay();
+      return fail(e);
+    }
+    busy = false;
+    liveTimer = setTimeout(liveTick, LIVE_MS);
+  }
+
   function fail(res) {
     busy = false;
     screenMode = false;
@@ -239,6 +302,7 @@
   }
 
   function drawOverlay(boxes) {
+    if (overlay) overlay.remove();
     overlay = document.createElement("div");
     overlay.style.cssText =
       "position:absolute;left:0;top:0;width:0;height:0;z-index:2147483646;pointer-events:none;";
