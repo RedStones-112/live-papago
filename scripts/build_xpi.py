@@ -16,5 +16,5 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for dp, _, fs in os.walk(os.path.join(root, d)):
             for f in fs:
                 p = os.path.join(dp, f)
-                z.write(p, os.path.relpath(p, root).replace(os.sep, "/"))
+                z.write(p, os.path.relpath(p, root).replace(os.sep, "/"), compress_type=zipfile.ZIP_STORED if p.endswith((".onnx", ".gz", ".wasm")) else zipfile.ZIP_DEFLATED)  # 큰 모델은 압축 안 함: 폰에서 풀 시간이 없어 로딩이 빨라진다
 print(out, round(os.path.getsize(out) / 1e6, 1), "MB")

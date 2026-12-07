@@ -339,6 +339,8 @@
     // 자동 모드의 진행 중 회차는 busy를 쓰지 않는다 (끄는 순간 버튼이 바로 다시 동작하도록)
     let failed = null;
     try {
+      // 지금 그려진 번역 글의 화면 위치 (숨기기가 캡처에 늦게 반영돼 번역 글이 찍혀도 "화면이 바뀜"으로 보지 않도록 비교에서 뺀다)
+      const mask = (overlay ? [...overlay.children] : []).concat([fab]).map((d) => { const r = d.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; });
       // 이전 번역 박스를 숨기고 캡처 (번역된 글자를 다시 인식하지 않도록)
       if (overlay) overlay.style.visibility = "hidden";
       fab.style.visibility = "hidden";
@@ -352,18 +354,16 @@
       }
       if (!liveOn || gen !== liveGen) return;
       if (!shot || !shot.ok) throw shot;
-      const res = await ask(screenMsg(shot.dataUrl, { live: true, skipIfSame: liveHasResult, stableCheck: liveTicks++ > 0 }));
+      const res = await ask(screenMsg(shot.dataUrl, { live: true, skipIfSame: liveHasResult, stableCheck: liveTicks++ > 0, mask }));
       if (!liveOn || gen !== liveGen) return;
       if (!res || !res.ok) throw res;
       liveHasResult = true;
       if (res.settling) {
-        // 화면이 아직 움직이는 중: 낡은 번역을 지우고 멈추면 번역
-        if (overlay) {
-          overlay.remove();
-          overlay = null;
-        }
+        // 화면이 아직 움직이는 중: 낡은 번역은 숨겨 두고(지우지 않음) 멈추면 번역. 같은 화면으로 돌아오면 다시 보여준다
+        if (overlay) overlay.style.display = "none";
       } else if (res.unchanged) {
-        // 화면이 그대로면 기존 번역을 유지
+        // 화면이 그대로면 기존 번역을 유지 (흔들림 때 숨겼던 것도 다시 보이기)
+        if (overlay) overlay.style.display = "";
       } else if (res.boxes.length) drawOverlay(res.boxes);
       else if (overlay) {
         overlay.remove();

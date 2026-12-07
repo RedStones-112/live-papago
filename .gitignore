@@ -6,3 +6,9 @@ models/
 models-direct/
 lib/direct/
 dbg/
+server-models/
+server/.venv/
+server/__pycache__/
+server/token.txt
+server/*.log
+server/glossary_auto.txt

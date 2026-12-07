@@ -1,0 +1,8 @@
+numpy
+pillow
+scipy
+onnxruntime-directml; sys_platform == 'win32'
+onnxruntime; sys_platform != 'win32'
+tokenizers
+fugashi
+unidic-lite

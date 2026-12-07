@@ -5,7 +5,7 @@
 const direct = (() => {
   const PAIRS = new Set(["ja>ko", "zh-CN>ko"]); // 확장 설정의 언어 코드 기준
   const WORKER_PAIR = { "ja>ko": "ja>ko", "zh-CN>ko": "zh>ko" };
-  const IDLE_MS = [180000, 60000, 60000]; // 1번 3분, 2·3번 1분 안 쓰면 종료 (메모리 회수)
+  const IDLE_MS = [900000, 60000, 60000]; // 1번 15분, 2·3번 1분 안 쓰면 종료 (메모리 회수)
   const INIT_TIMEOUT = 300000;
   const RUN_TIMEOUT = 120000;
   const cfg = { secondMinLoad: 40 }; // 1번 워커에 이만큼(글자 수) 이상 밀려 있을 때만 2번 워커를 띄운다
@@ -96,7 +96,7 @@ const direct = (() => {
   function pick(pair, chars) {
     const ready = slots.filter((x) => x.loaded.has(pair));
     const best = ready.length ? ready.reduce((m, x) => (x.load < m.load ? x : m)) : slots[0];
-    if (best.load >= cfg.secondMinLoad) {
+    if (ready.length && best.load >= cfg.secondMinLoad) { // 1번이 다 올라간 뒤에만 (동시에 올리면 서로 느려짐)
       const next = slots.find((x) => !x.loaded.has(pair) && !x.inits.has(pair));
       if (next) next.job(pair, async () => {}).catch(() => {}); // 모델만 미리 올린다 (기다리지 않음)
     }

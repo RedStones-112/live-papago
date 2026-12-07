@@ -1,115 +1,5 @@
-// 번역 엔진: Microsoft Translator F0(기본, 매달 200만 자 무료) / DeepL(평생 100만 자, 예비) / 내 PC 모델(선택).
-// 고른 엔진이 실패하면(키 없음, 한도 초과 등) 다음 엔진으로 자동 대체.
-const MS = "https://api.cognitive.microsofttranslator.com/translate?api-version=3.0";
-const DEEPL = "https://api-free.deepl.com/v2";
+// 번역 엔진: 폰 안에서 번역(온디바이스). 화면 번역(📷)은 PC 서버가 켜져 있으면 PC 가 처리한다.
 const cache = new Map(); // "tgt|text" -> 번역문
-
-// 사용량 집계 (이 확장이 보낸 글자 수, 월 단위로 초기화). add = {textChars: 10, msChars: 10, ...}
-let usageQ = Promise.resolve();
-function bump(add) {
-  usageQ = usageQ.then(async () => {
-    const d = new Date();
-    const month = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-    let { usage } = await browser.storage.local.get("usage");
-    if (!usage || usage.month !== month) usage = { month };
-    for (const [k, v] of Object.entries(add)) usage[k] = (usage[k] || 0) + v;
-    await browser.storage.local.set({ usage });
-  });
-}
-
-// 글자 수/개수 제한에 맞춰 나눠서 보냄
-function chunks(texts, maxItems, maxChars) {
-  const out = [];
-  for (let i = 0; i < texts.length; ) {
-    const part = [];
-    let n = 0;
-    while (i < texts.length && part.length < maxItems && (n + texts[i].length <= maxChars || !part.length)) {
-      n += texts[i].length;
-      part.push(texts[i++]);
-    }
-    out.push(part);
-  }
-  return out;
-}
-
-// ---------- Microsoft Translator (Azure, F0 무료 등급) ----------
-const MS_TO = { ko: "ko", en: "en", ja: "ja", "zh-CN": "zh-Hans", "zh-TW": "zh-Hant" };
-
-async function ms(texts, source, target) {
-  const { msKey, msRegion } = await browser.storage.local.get(["msKey", "msRegion"]);
-  if (!msKey) throw new Error("Microsoft Translator 키가 없습니다 (확장 설정에서 키 입력)");
-  const out = [];
-  // 요청당 최대 1000개 / 5만 자. from은 비워서 자동 감지
-  for (const part of chunks(texts, 1000, 45000)) {
-    const res = await fetch(MS + "&to=" + (MS_TO[target] || target), {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Ocp-Apim-Subscription-Key": msKey,
-        ...(msRegion ? { "Ocp-Apim-Subscription-Region": msRegion } : {}),
-      },
-      body: JSON.stringify(part.map((Text) => ({ Text }))),
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      const code = (body.match(/"code":\s*(\d+)/) || [])[1] || "";
-      if (code === "403001") throw new Error("Microsoft 무료 한도(이번 달 200만 자)를 다 썼습니다. 다음 달에 초기화돼요.");
-      if (res.status === 401) throw new Error("Microsoft 키 또는 지역(region)이 올바르지 않습니다");
-      if (res.status === 429) throw new Error("Microsoft 요청이 너무 많습니다. 잠시 후 다시 시도하세요.");
-      throw new Error(`Microsoft ${res.status}: ${body}`);
-    }
-    out.push(...(await res.json()).map((r) => r.translations[0].text));
-    bump({ msChars: part.reduce((s, t) => s + t.length, 0) });
-  }
-  return out;
-}
-
-// ---------- DeepL (API Developer 플랜: 평생 100만 자, 초기화 안 됨 → 예비용) ----------
-const DEEPL_TARGET = { ko: "KO", en: "EN-US", ja: "JA", "zh-CN": "ZH-HANS", "zh-TW": "ZH-HANT" };
-
-async function deeplFetch(path, init = {}) {
-  const { deeplKey } = await browser.storage.local.get("deeplKey");
-  if (!deeplKey) throw new Error("DeepL API 키가 없습니다 (확장 설정에서 키 입력)");
-  const res = await fetch(DEEPL + path, {
-    ...init,
-    headers: { Authorization: "DeepL-Auth-Key " + deeplKey, ...(init.headers || {}) },
-  });
-  if (res.status === 456) throw new Error("DeepL 한도(평생 100만 자)를 다 썼습니다. 초기화되지 않아요.");
-  if (res.status === 403) throw new Error("DeepL 키가 올바르지 않습니다");
-  if (res.status === 429) throw new Error("DeepL 요청이 너무 많습니다. 잠시 후 다시 시도하세요.");
-  if (!res.ok) throw new Error(`DeepL ${res.status}: ${await res.text()}`);
-  return res.json();
-}
-
-async function deepl(texts, source, target) {
-  const out = [];
-  // 요청당 최대 50개 / 128KB. source_lang은 비워서 자동 감지
-  for (const part of chunks(texts, 50, 20000)) {
-    const data = await deeplFetch("/translate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: part, target_lang: DEEPL_TARGET[target] || target.toUpperCase() }),
-    });
-    out.push(...data.translations.map((t) => t.text));
-  }
-  return out;
-}
-
-// ---------- 내 PC 모델 서버 (선택) ----------
-// POST {localUrl} {texts, source, target} -> {translations: [...]}
-async function local(texts, source, target) {
-  const { localUrl, localToken } = await browser.storage.local.get(["localUrl", "localToken"]);
-  if (!localUrl) throw new Error("내 PC 모델 주소가 없습니다");
-  const res = await fetch(localUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...(localToken ? { "X-Token": localToken } : {}) },
-    body: JSON.stringify({ texts, source, target }),
-  });
-  if (!res.ok) throw new Error(`내 PC 모델 ${res.status}: ${await res.text()}`);
-  const { translations } = await res.json();
-  if (!Array.isArray(translations) || translations.length !== texts.length) throw new Error("내 PC 모델 응답 개수 불일치");
-  return translations;
-}
 
 // ---------- 온디바이스 (기본): 폰 안에서 번역, API/키/네트워크 불필요 (device.js) ----------
 async function onDevice(texts, source, target) {
@@ -124,29 +14,25 @@ async function onDevice(texts, source, target) {
   return device.translate(texts, source, target);
 }
 
-const ENGINES = { device: onDevice, ms, deepl, local };
-
-// 0.7부터 기본 엔진이 온디바이스. 예전 버전에서 저장된 엔진 값(ms 등)이 남아 있으면 한 번만 온디바이스로 바꾼다.
-browser.storage.local.get("engineV").then((s) => {
-  if (s.engineV !== 2) browser.storage.local.set({ engine: "device", engineV: 2, lastError: "" });
-});
-
+// PC 서버가 켜져 있으면 웹페이지 글도 PC(PLaMo)에서 번역한다. 안 되면 폰 안에서.
+const PC_TEXT = new Set(["ja", "en", "zh-CN"]);
 async function runEngine(texts, source, target) {
-  const { engine } = await browser.storage.local.get("engine");
-  const first = ENGINES[engine] ? engine : "device";
-  // 온디바이스는 외부로 아무것도 보내지 않는 모드라 실패해도 API로 몰래 넘어가지 않는다.
-  // 그 외 엔진은 고른 엔진 → Microsoft → DeepL 순서로 시도 (DeepL은 평생 한도라 마지막)
-  const order = first === "device" ? ["device"] : [...new Set([first, "ms", "deepl"])];
-  let firstErr = null;
-  for (const name of order) {
-    try {
-      return await ENGINES[name](texts, source, target);
-    } catch (e) {
-      console.warn(`[Live Translate] ${name} 실패:`, e);
-      firstErr = firstErr || e;
+  if (target === "ko" && PC_TEXT.has(source)) {
+    const cfg = await pcAlive();
+    if (cfg) {
+      try {
+        const res = await pcFetch(cfg, "/translate", { method: "POST", body: JSON.stringify({ texts, source, target }) }, 60000);
+        const j = await res.json();
+        if (j.ok && !j.unsupported && Array.isArray(j.texts) && j.texts.length === texts.length) return j.texts;
+        if (!j.ok) throw new Error(j.error || "서버 오류 " + res.status);
+      } catch (e) {
+        pcDownUntil = Date.now() + 30000;
+        pcOkUntil = 0;
+        pcNote("PC 서버 글 번역 실패 (폰 안에서 처리): " + (e.message || e));
+      }
     }
   }
-  throw firstErr;
+  return onDevice(texts, source, target);
 }
 
 const inflight = new Map(); // 번역 중인 글 -> promise
@@ -156,7 +42,6 @@ async function translate(texts, source, target) {
   const todo = [...new Set(clean.filter((t) => t && !cache.has(k(t)) && !inflight.has(k(t))))];
   if (todo.length) {
     const p = runEngine(todo, source, target).then((out) => {
-      bump({ textCalls: 1, textChars: todo.reduce((s, t) => s + t.length, 0) });
       todo.forEach((t, i) => cache.set(k(t), out[i]));
       while (cache.size > 3000) cache.delete(cache.keys().next().value); // 오래 돌려도 메모리가 늘지 않게
     });
@@ -218,7 +103,8 @@ async function makeOcr(lang) {
 
 async function shot(sender, live) {
   // 자동 모드는 PNG 인코딩(느림) 대신 JPEG로 캡처
-  const o = live ? { format: "jpeg", quality: 90 } : { format: "png" };
+  // PC 서버가 최근 응답했으면 JPEG(85)로: PNG 의 1/2~1/3 크기라 전송이 빠르고, 서버 OCR 결과는 같다 (예시 화면으로 확인)
+  const o = live ? { format: "jpeg", quality: 90 } : Date.now() < pcOkUntil ? { format: "jpeg", quality: 85 } : { format: "png" };
   try {
     return await browser.tabs.captureVisibleTab(sender.tab.windowId, o);
   } catch (e) {
@@ -241,11 +127,30 @@ function thumb(bmp) {
   for (let i = 0; i < px.length; i++) px[i] = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8;
   return px;
 }
-function sameScreen(a, b) {
+function diffCount(a, b, mask) {
+  if (!a || !b || a.length !== b.length) return -1;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) if (!(mask && mask[i]) && Math.abs(a[i] - b[i]) > 20) diff++;
+  return diff;
+}
+function sameScreen(a, b, mask) {
   if (!a || !b || a.length !== b.length) return false;
   let diff = 0;
-  for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 20 && ++diff > 6) return false;
+  for (let i = 0; i < a.length; i++) if (!(mask && mask[i]) && Math.abs(a[i] - b[i]) > 20 && ++diff > 6) return false;
   return true;
+}
+// 비교에서 뺄 영역(번역 글이 그려진 자리, CSS px) -> 썸네일 픽셀 표시
+function thumbMask(rects, cssW, w, len) {
+  if (!rects || !rects.length || !cssW) return null;
+  const k = w / cssW;
+  const h = len / w;
+  const mk = new Uint8Array(len);
+  for (const [x, y, rw, rh] of rects) {
+    const x0 = Math.max(0, Math.floor(x * k) - 2), x1 = Math.min(w - 1, Math.ceil((x + rw) * k) + 2);
+    const y0 = Math.max(0, Math.floor(y * k) - 2), y1 = Math.min(h - 1, Math.ceil((y + rh) * k) + 2);
+    for (let yy = y0; yy <= y1; yy++) mk.fill(1, yy * w + x0, yy * w + x1 + 1);
+  }
+  return mk;
 }
 
 // ---------- OCR 보조: 검출 못한 테두리 글자 재인식(2차 패스) / 가장자리 잡음 정리 ----------
@@ -716,6 +621,66 @@ async function detectBlocks(worker, c, m, vert, onBlock, boxes) {
   return res;
 }
 
+// ---------- PC 서버: 화면 캡처를 같은 Wi-Fi 의 PC 로 보내 글자 찾기/OCR/번역을 맡긴다 (server/pc_server.py). 안 되면 폰 안에서 처리 ----------
+const pcNote = (msg) => {
+  console.warn("[Live Translate]", msg);
+  browser.storage.local.set({ lastError: msg, pcStatus: new Date().toLocaleTimeString("ko-KR") + " " + msg });
+};
+let pcOkUntil = 0; // 이 시각까지는 서버가 살아 있다고 보고 확인을 건너뜀
+let pcDownUntil = 0; // 이 시각까지는 서버를 시도하지 않음 (실패 직후 폰 단독으로)
+async function pcConfig() {
+  const { pcUrl, pcToken } = await browser.storage.local.get(["pcUrl", "pcToken"]);
+  return pcUrl ? { url: pcUrl.replace(/\/+$/, ""), token: pcToken || "" } : null;
+}
+async function pcFetch(cfg, path, opt, ms) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    return await fetch(cfg.url + path, { ...opt, headers: { "Content-Type": "application/json", ...(cfg.token ? { "X-Token": cfg.token } : {}) }, signal: ctl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+// 서버가 켜져 있고 토큰이 맞는지 (1.5초 안에 답이 없으면 없는 것으로 본다)
+async function pcAlive() {
+  const cfg = await pcConfig();
+  if (!cfg) {
+    pcNote("PC 서버 주소가 저장되어 있지 않습니다 (폰 안에서 처리)");
+    return null;
+  }
+  if (Date.now() < pcDownUntil) return null;
+  if (Date.now() < pcOkUntil) return cfg;
+  try {
+    const j = await (await pcFetch(cfg, "/health", {}, 1500)).json();
+    if (!j.ok || j.auth === false) throw new Error(j.auth === false ? "토큰이 맞지 않습니다" : "서버 응답 이상");
+    pcOkUntil = Date.now() + 20000;
+    browser.storage.local.set({ lastError: "", pcStatus: new Date().toLocaleTimeString("ko-KR") + " PC 서버 연결됨" });
+    return cfg;
+  } catch (e) {
+    pcDownUntil = Date.now() + 30000;
+    pcNote("PC 서버 연결 실패 (폰 안에서 처리): " + (e.name === "AbortError" ? "1.5초 안에 응답 없음" : e.message || e));
+    return null;
+  }
+}
+async function pcScreen(m) {
+  if (m.target !== "ko" || !PC_TEXT.has(m.source)) return null; // 서버는 일본어/영어/중국어 -> 한국어
+  const cfg = await pcAlive();
+  if (!cfg) return null;
+  const t0 = performance.now();
+  try {
+    const res = await pcFetch(cfg, "/screen", { method: "POST", body: JSON.stringify({ dataUrl: m.dataUrl, source: m.source, target: m.target, vertical: m.vertical, cssW: m.cssW, cssH: m.cssH, live: !!m.live, why: m._why }) }, 30000);
+    const j = await res.json();
+    if (!j.ok) throw new Error(j.error || "서버 오류 " + res.status);
+    if (j.unsupported) return null;
+    return { boxes: j.boxes, timing: { "PC 왕복": Math.round(performance.now() - t0), ...Object.fromEntries(Object.entries(j.timing || {}).map(([k, v]) => ["PC " + k, v])) } };
+  } catch (e) {
+    pcDownUntil = Date.now() + 30000;
+    pcOkUntil = 0;
+    pcNote("PC 서버 처리 실패 (폰 안에서 처리): " + (e.message || e));
+    return null;
+  }
+}
+
 let lastTiming = null;
 let prevFrame = null; // 자동 모드 직전 프레임 (화면이 멈췄는지 판단)
 
@@ -747,18 +712,33 @@ async function translateScreenImpl(m) {
   const tkey = `${m.source}>${m.target}|${vert ? "v" : "h"}|${bmp.width}x${bmp.height}`;
   const tpx = m.live ? thumb(bmp) : null;
   // 자동 모드: 직전 프레임과도 같을 때(= 화면이 멈췄을 때)만 번역한다. 스크롤 중에는 번역을 미루고 낡은 번역을 지운다.
-  const stable = !m.stableCheck || (prevFrame && prevFrame.key === tkey && sameScreen(prevFrame.px, tpx));
+  const mk = m.live ? thumbMask(m.mask, m.cssW, 160, tpx.length) : null;
+  // 진단: 왜 다시 번역하는지 PC 서버 로그에 남긴다
+  m._why = m.live
+    ? { v: browser.runtime.getManifest().version, skip: !!m.skipIfSame, thumb: lastThumb ? (lastThumb.key === tkey ? "same-key" : lastThumb.key ? "other-key" : "cleared") : "none",
+        dThumb: lastThumb ? diffCount(lastThumb.px, tpx, mk) : null, dPrev: prevFrame ? diffCount(prevFrame.px, tpx, mk) : null, mask: (m.mask || []).length, stableCheck: !!m.stableCheck }
+    : null;
+  const stable = !m.stableCheck || (prevFrame && prevFrame.key === tkey && sameScreen(prevFrame.px, tpx, mk));
   if (m.live) prevFrame = { key: tkey, px: tpx };
-  if (m.live && m.skipIfSame && lastThumb && lastThumb.key === tkey && sameScreen(lastThumb.px, tpx)) {
+  if (m.live && m.skipIfSame && lastThumb && lastThumb.key === tkey && sameScreen(lastThumb.px, tpx, mk)) {
     bmp.close();
     return null; // 변화 없음
   }
   if (m.live && !stable) {
     bmp.close();
-    if (lastThumb) lastThumb = { ...lastThumb, key: "" }; // 낡은 번역은 더 이상 이 화면과 같지 않음
+    // 번역 기억(lastThumb)은 지우지 않는다: 잠깐 흔들렸다가 같은 화면으로 돌아오면 다시 번역하지 않고 기존 번역을 다시 보여준다
     return "settling";
   }
   lastThumb = null;
+  // PC 서버가 켜져 있으면 거기서 처리 (폰은 캡처만 보냄). 안 되면 아래 폰 단독 처리로 넘어간다.
+  const srv = await pcScreen(m);
+  checkSuperseded(m);
+  if (srv) {
+    bmp.close();
+    lastTiming = srv.timing;
+    if (m.live) lastThumb = { key: tkey, px: tpx };
+    return srv.boxes;
+  }
   // 해상도를 낮추면 작은 글자/테두리 글자를 놓치므로 자동 모드도 같은 해상도 (대신 변화 없는 화면은 건너뜀)
   const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
   const c = document.createElement("canvas");
@@ -917,7 +897,6 @@ async function translateScreenImpl(m) {
   T["전체"] = Math.round(performance.now() - T0);
   lastTiming = T;
   console.log("[Live Translate] 시간(ms)", JSON.stringify(T));
-  bump({ imgCalls: 1 });
 
   // 캡처 이미지 좌표 -> 화면(CSS px) 좌표
   const kx = m.cssW / c.width;
@@ -953,15 +932,11 @@ async function translateScreenImpl(m) {
   return boxes;
 }
 
-async function usage() {
-  const d = await deeplFetch("/usage");
-  return { used: d.character_count, limit: d.character_limit };
-}
-
 // 첫 번역 전에 모델(OCR/검출기/번역기)을 미리 올려 둔다. 3분 안에 이미 했으면 건너뜀 (direct.js 가 3분 유휴 시 내려서 메모리를 돌려줌)
 let warmAt = 0;
 async function prewarm(m) {
   if (Date.now() - warmAt < 150000 || !OCR_LANG_VERT[m.source]) return;
+  if (m.target === "ko" && PC_TEXT.has(m.source) && (await pcAlive())) return; // PC 서버가 있으면 폰 안 모델을 미리 올리지 않는다 (메모리 절약)
   warmAt = Date.now();
   try {
     await ocrWorker((m.vertical ? OCR_LANG_VERT[m.source] : OCR_LANG[m.source]) || "eng");
@@ -985,5 +960,4 @@ browser.runtime.onMessage.addListener((m, sender) => {
     return shot(sender, m.live).then((dataUrl) => ({ ok: true, dataUrl }), fail);
   if (m.type === "screen")
     return translateScreen(m).then((boxes) => ({ ok: true, unchanged: boxes === null, settling: boxes === "settling", boxes: Array.isArray(boxes) ? boxes : [], timing: lastTiming }), fail);
-  if (m.type === "usage") return usage().then((r) => ({ ok: true, ...r }), fail);
 });
